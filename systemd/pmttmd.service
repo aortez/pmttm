@@ -1,0 +1,16 @@
+[Unit]
+Description=pmttmd — Prusa CORE One+ local daemon and print-run recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=pmttmd=info
+# Set PMTTM_PRINTER_URL and optional PMTTM_CAMERA_RTSP in ~/.config/pmttm/env
+EnvironmentFile=-%h/.config/pmttm/env
+ExecStart=%h/.local/bin/pmttmd --bind 127.0.0.1:7431
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,587 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pmttm_core::{
+    ActiveRecording, AddNoteRequest, RunDetailResponse, RunMetadata, RunNote, RunOutcome,
+    TelemetryPoint, sanitize_slug,
+};
+use time::OffsetDateTime;
+use time::format_description::parse_borrowed;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+use crate::backend::PrinterPoll;
+use crate::camera::{CameraHub, FrameData, now_ms};
+
+const TELEMETRY_INTERVAL_MS: i64 = 5_000;
+const HEARTBEAT_FRAME_INTERVAL_MS: i64 = 60_000;
+const MIN_LAYER_FRAME_GAP_MS: i64 = 2_000;
+const MIN_Z_STEP_MM: f64 = 0.05;
+
+struct ActiveRun {
+    meta: RunMetadata,
+    dir: PathBuf,
+    last_telemetry_ms: i64,
+    last_state: String,
+    last_frame_ms: i64,
+    last_frame_z: Option<f64>,
+    last_meta_flush_ms: i64,
+}
+
+pub struct RunRecorder {
+    runs_dir: PathBuf,
+    active: Mutex<Option<ActiveRun>>,
+}
+
+impl RunRecorder {
+    pub fn new(data_dir: &Path) -> std::io::Result<Arc<Self>> {
+        let runs_dir = data_dir.join("runs");
+        fs::create_dir_all(&runs_dir)?;
+        let recorder = Arc::new(Self {
+            runs_dir,
+            active: Mutex::new(None),
+        });
+        recorder.close_orphaned_runs();
+        Ok(recorder)
+    }
+
+    fn close_orphaned_runs(&self) {
+        let Ok(entries) = fs::read_dir(&self.runs_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let meta_path = entry.path().join("run.json");
+            let Ok(text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(mut meta) = serde_json::from_str::<RunMetadata>(&text) else {
+                continue;
+            };
+            if meta.outcome == RunOutcome::InProgress {
+                meta.outcome = RunOutcome::Unknown;
+                meta.ended_at_ms.get_or_insert_with(now_ms);
+                if let Some(end) = meta.ended_at_ms {
+                    meta.duration_s = Some(((end - meta.started_at_ms).max(0) / 1000) as u64);
+                }
+                let _ = write_json_atomic(&meta_path, &meta);
+            }
+        }
+    }
+
+    pub async fn active_summary(&self) -> Option<ActiveRecording> {
+        let guard = self.active.lock().await;
+        guard.as_ref().map(|r| ActiveRecording {
+            run_id: r.meta.id.clone(),
+            started_at_ms: r.meta.started_at_ms,
+            frame_count: r.meta.frame_count,
+            sample_count: r.meta.sample_count,
+        })
+    }
+
+    pub async fn on_poll(self: &Arc<Self>, poll: &PrinterPoll, camera: &Arc<CameraHub>) {
+        let state = poll.printer.normalized_state();
+        let is_active = poll.printer.is_active_print();
+        let incoming_job_id = poll.job.as_ref().map(|j| j.id);
+        let now = now_ms();
+
+        let mut to_finalize: Option<(RunMetadata, PathBuf)> = None;
+        let mut need_frame_capture: Option<(PathBuf, u64)> = None;
+
+        {
+            let mut guard = self.active.lock().await;
+
+            // If a different job started while a previous run was still open, close the old one.
+            let job_switched = guard.as_ref().is_some_and(|r| {
+                is_active
+                    && incoming_job_id.is_some()
+                    && r.meta.job_id.is_some()
+                    && r.meta.job_id != incoming_job_id
+            });
+
+            if (!is_active || job_switched)
+                && let Some(mut old) = guard.take()
+            {
+                let outcome = infer_outcome(&state, old.meta.final_progress);
+                old.meta.outcome = outcome;
+                old.meta.ended_at_ms = Some(now);
+                old.meta.duration_s = Some(((now - old.meta.started_at_ms).max(0) / 1000) as u64);
+                let _ = append_telemetry(&old.dir, &telemetry_point(now, poll));
+                old.meta.sample_count += 1;
+                let _ = write_json_atomic(&old.dir.join("run.json"), &old.meta);
+                to_finalize = Some((old.meta, old.dir));
+            }
+
+            if is_active {
+                if guard.is_none() {
+                    match create_run(&self.runs_dir, now, poll) {
+                        Ok(new_run) => {
+                            info!(run_id = %new_run.meta.id, file = %new_run.meta.display_name, "started recording print run");
+                            camera.set_recording_active(true);
+                            need_frame_capture = Some((new_run.dir.clone(), 1));
+                            *guard = Some(new_run);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, dir = %self.runs_dir.display(), "failed to create run directory");
+                        }
+                    }
+                }
+
+                if let Some(run) = guard.as_mut() {
+                    if let Some(job) = &poll.job {
+                        run.meta.job_id = Some(job.id);
+                        run.meta.final_progress = job.progress;
+                        if let Some(dn) = &job.display_name
+                            && !dn.is_empty()
+                        {
+                            run.meta.display_name = dn.clone();
+                        }
+                        if let Some(fnm) = &job.file_name
+                            && !fnm.is_empty()
+                        {
+                            run.meta.file_name = fnm.clone();
+                        }
+                        if job.file_path.is_some() {
+                            run.meta.file_path = job.file_path.clone();
+                        }
+                    }
+
+                    if let Some(z) = poll.printer.axis_z {
+                        run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                    }
+
+                    let state_changed = run.last_state != state;
+                    let z_advanced = match (poll.printer.axis_z, run.last_frame_z) {
+                        (Some(z), Some(prev)) => z >= prev + MIN_Z_STEP_MM,
+                        (Some(z), None) => z > 0.0,
+                        _ => false,
+                    };
+
+                    if state_changed
+                        || z_advanced
+                        || now - run.last_telemetry_ms >= TELEMETRY_INTERVAL_MS
+                    {
+                        if append_telemetry(&run.dir, &telemetry_point(now, poll)).is_ok() {
+                            run.meta.sample_count += 1;
+                            run.last_telemetry_ms = now;
+                        }
+                        run.last_state = state.clone();
+                    }
+
+                    if need_frame_capture.is_none() {
+                        let layer_trigger =
+                            z_advanced && (now - run.last_frame_ms >= MIN_LAYER_FRAME_GAP_MS);
+                        let heartbeat_trigger =
+                            now - run.last_frame_ms >= HEARTBEAT_FRAME_INTERVAL_MS;
+                        if layer_trigger || heartbeat_trigger {
+                            let next_idx = run.meta.frame_count + 1;
+                            need_frame_capture = Some((run.dir.clone(), next_idx));
+                        }
+                    }
+
+                    if now - run.last_meta_flush_ms >= 15_000 {
+                        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+                        run.last_meta_flush_ms = now;
+                    }
+                }
+            } else {
+                camera.set_recording_active(false);
+            }
+        }
+
+        // Capture frame outside the mutex so camera I/O never blocks HTTP handlers.
+        if let Some((dir, idx)) = need_frame_capture
+            && let Ok(frame) = camera.snapshot(Duration::from_secs(4)).await
+            && save_frame(&dir, idx, &frame).is_ok()
+        {
+            let mut guard = self.active.lock().await;
+            if let Some(run) = guard.as_mut()
+                && run.dir == dir
+            {
+                run.meta.frame_count = idx;
+                run.last_frame_ms = now;
+                run.last_frame_z = poll.printer.axis_z;
+                let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+                run.last_meta_flush_ms = now;
+            }
+        }
+
+        if let Some((mut meta, dir)) = to_finalize {
+            // Best-effort final snapshot of the finished bed.
+            if let Ok(frame) = camera.snapshot(Duration::from_secs(3)).await {
+                let idx = meta.frame_count + 1;
+                if save_frame(&dir, idx, &frame).is_ok() {
+                    meta.frame_count = idx;
+                    self.update_media(&dir, |m| m.frame_count = idx).await;
+                }
+            }
+            info!(
+                run_id = %meta.id,
+                outcome = ?meta.outcome,
+                frames = meta.frame_count,
+                "finished recording print run"
+            );
+            let recorder = Arc::clone(self);
+            tokio::spawn(async move {
+                if meta.frame_count >= 2 && stitch_timelapse(&dir).await {
+                    recorder
+                        .update_media(&dir, |m| m.timelapse_ready = true)
+                        .await;
+                    info!(run_id = %meta.id, "stitched timelapse.mp4");
+                }
+                refresh_review(dir);
+            });
+        }
+    }
+
+    // An operator may add a note while the final snapshot or ffmpeg is in flight.
+    async fn update_media(&self, dir: &Path, update: impl FnOnce(&mut RunMetadata)) {
+        let _guard = self.active.lock().await;
+        let path = dir.join("run.json");
+        let save = || -> std::io::Result<()> {
+            let mut current = serde_json::from_slice(&fs::read(&path)?)?;
+            update(&mut current);
+            write_json_atomic(&path, &current)
+        };
+        if let Err(e) = save() {
+            warn!(error = %e, dir = %dir.display(), "failed to update run media");
+        }
+    }
+
+    pub fn list_runs(&self) -> Vec<RunMetadata> {
+        let Ok(entries) = fs::read_dir(&self.runs_dir) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        for entry in entries.flatten() {
+            let meta_path = entry.path().join("run.json");
+            if let Ok(text) = fs::read_to_string(&meta_path)
+                && let Ok(meta) = serde_json::from_str::<RunMetadata>(&text)
+            {
+                runs.push(meta);
+            }
+        }
+        runs.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        runs
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<RunDetailResponse, String> {
+        let dir = self.run_dir(run_id)?;
+        let text = fs::read_to_string(dir.join("run.json"))
+            .map_err(|_| format!("run '{run_id}' not found"))?;
+        let run: RunMetadata =
+            serde_json::from_str(&text).map_err(|e| format!("corrupt run.json: {e}"))?;
+        let mut frames = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir.join("frames")) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && name.ends_with(".jpg")
+                {
+                    frames.push(name.to_owned());
+                }
+            }
+        }
+        frames.sort();
+        Ok(RunDetailResponse { run, frames })
+    }
+
+    pub fn get_telemetry(&self, run_id: &str) -> Result<Vec<TelemetryPoint>, String> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join("telemetry.ndjson");
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(Vec::new());
+        };
+        let mut points = Vec::new();
+        for line in text.lines() {
+            if let Ok(pt) = serde_json::from_str::<TelemetryPoint>(line) {
+                points.push(pt);
+            }
+        }
+        Ok(points)
+    }
+
+    pub fn frame_path(&self, run_id: &str, frame_name: &str) -> Result<PathBuf, String> {
+        validate_safe_name(frame_name)?;
+        let path = self.run_dir(run_id)?.join("frames").join(frame_name);
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!("frame '{frame_name}' not found"))
+        }
+    }
+
+    pub fn timelapse_path(&self, run_id: &str) -> Result<PathBuf, String> {
+        let path = self.run_dir(run_id)?.join("timelapse.mp4");
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!("timelapse not ready for run '{run_id}'"))
+        }
+    }
+
+    pub async fn add_note(&self, run_id: &str, req: AddNoteRequest) -> Result<RunMetadata, String> {
+        if let Some(r) = req.rating
+            && !(1..=5).contains(&r)
+        {
+            return Err("rating must be between 1 and 5".into());
+        }
+        let dir = self.run_dir(run_id)?;
+        let meta_path = dir.join("run.json");
+        let note = RunNote {
+            timestamp_ms: now_ms(),
+            author: req
+                .author
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| "operator".into()),
+            text: req.text,
+        };
+
+        let mut guard = self.active.lock().await;
+        if let Some(active) = guard.as_mut()
+            && active.meta.id == run_id
+        {
+            active.meta.notes.push(note);
+            if let Some(outcome) = req.outcome {
+                active.meta.outcome = outcome;
+            }
+            if let Some(rating) = req.rating {
+                active.meta.rating = Some(rating);
+            }
+            write_json_atomic(&meta_path, &active.meta)
+                .map_err(|e| format!("failed to write run.json: {e}"))?;
+            return Ok(active.meta.clone());
+        }
+
+        let text =
+            fs::read_to_string(&meta_path).map_err(|_| format!("run '{run_id}' not found"))?;
+        let mut meta: RunMetadata =
+            serde_json::from_str(&text).map_err(|e| format!("corrupt run.json: {e}"))?;
+        meta.notes.push(note);
+        if let Some(outcome) = req.outcome {
+            meta.outcome = outcome;
+        }
+        if let Some(rating) = req.rating {
+            meta.rating = Some(rating);
+        }
+        write_json_atomic(&meta_path, &meta)
+            .map_err(|e| format!("failed to write run.json: {e}"))?;
+        refresh_review(dir);
+        Ok(meta)
+    }
+
+    fn run_dir(&self, run_id: &str) -> Result<PathBuf, String> {
+        validate_safe_name(run_id)?;
+        let dir = self.runs_dir.join(run_id);
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err(format!("run '{run_id}' not found"))
+        }
+    }
+}
+
+fn refresh_review(dir: PathBuf) {
+    tokio::task::spawn_blocking(move || match pmttm_review::generate(&dir, None) {
+        Ok(report) => {
+            for message in report.warnings {
+                warn!(run_id = %report.id, %message, "print review warning");
+            }
+        }
+        Err(e) => warn!(error = %e, dir = %dir.display(), "could not build print review"),
+    });
+}
+
+fn save_frame(dir: &Path, idx: u64, frame: &FrameData) -> std::io::Result<()> {
+    let name = format!("frame_{idx:06}.jpg");
+    fs::create_dir_all(dir.join("frames"))?;
+    fs::write(dir.join("frames").join(&name), &frame.bytes)?;
+    let timing = pmttm_core::FrameTime {
+        name,
+        timestamp_ms: frame.captured_at_ms,
+    };
+    if let Err(e) = append_record(&dir.join("frames.ndjson"), &timing) {
+        warn!(error = %e, dir = %dir.display(), "missing frame timestamp");
+    }
+    Ok(())
+}
+
+fn validate_safe_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        Err(format!("invalid identifier '{name}'"))
+    } else {
+        Ok(())
+    }
+}
+
+fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<ActiveRun> {
+    let display_name = poll
+        .job
+        .as_ref()
+        .and_then(|j| j.display_name.clone().or_else(|| j.file_name.clone()))
+        .unwrap_or_else(|| "print".into());
+    let file_name = poll
+        .job
+        .as_ref()
+        .and_then(|j| j.file_name.clone())
+        .unwrap_or_else(|| display_name.clone());
+    let slug = sanitize_slug(&display_name);
+    let ts = format_utc_stamp();
+    let mut id = format!("{ts}-{slug}");
+    let mut dir = runs_dir.join(&id);
+    let mut suffix = 2u32;
+    while dir.exists() {
+        id = format!("{ts}-{slug}-{suffix}");
+        dir = runs_dir.join(&id);
+        suffix += 1;
+    }
+    fs::create_dir_all(dir.join("frames"))?;
+
+    let meta = RunMetadata {
+        id,
+        job_id: poll.job.as_ref().map(|j| j.id),
+        file_name,
+        display_name,
+        file_path: poll.job.as_ref().and_then(|j| j.file_path.clone()),
+        started_at_ms: now,
+        ended_at_ms: None,
+        duration_s: None,
+        outcome: RunOutcome::InProgress,
+        final_progress: poll.job.as_ref().map_or(0.0, |j| j.progress),
+        max_z: poll.printer.axis_z,
+        frame_count: 0,
+        sample_count: 0,
+        timelapse_ready: false,
+        rating: None,
+        notes: Vec::new(),
+    };
+    write_json_atomic(&dir.join("run.json"), &meta)?;
+
+    let mut run = ActiveRun {
+        meta,
+        dir,
+        last_telemetry_ms: 0,
+        last_state: String::new(),
+        last_frame_ms: 0,
+        last_frame_z: None,
+        last_meta_flush_ms: now,
+    };
+    if append_telemetry(&run.dir, &telemetry_point(now, poll)).is_ok() {
+        run.meta.sample_count = 1;
+        run.last_telemetry_ms = now;
+        run.last_state = poll.printer.normalized_state();
+        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+    }
+    Ok(run)
+}
+
+fn telemetry_point(now: i64, poll: &PrinterPoll) -> TelemetryPoint {
+    TelemetryPoint {
+        timestamp_ms: now,
+        state: poll.printer.normalized_state(),
+        progress: poll.job.as_ref().map(|j| j.progress),
+        temp_nozzle: poll.printer.temp_nozzle,
+        target_nozzle: poll.printer.target_nozzle,
+        temp_bed: poll.printer.temp_bed,
+        target_bed: poll.printer.target_bed,
+        axis_z: poll.printer.axis_z,
+        fan_hotend: poll.printer.fan_hotend,
+        fan_print: poll.printer.fan_print,
+    }
+}
+
+fn infer_outcome(state: &str, final_progress: f64) -> RunOutcome {
+    match state {
+        "FINISHED" => RunOutcome::Finished,
+        "STOPPED" => RunOutcome::Stopped,
+        "ERROR" => RunOutcome::Failed,
+        "IDLE" if final_progress >= 99.0 => RunOutcome::Finished,
+        "IDLE" => RunOutcome::Stopped,
+        _ => RunOutcome::Unknown,
+    }
+}
+
+fn append_telemetry(dir: &Path, point: &TelemetryPoint) -> std::io::Result<()> {
+    append_record(&dir.join("telemetry.ndjson"), point)
+}
+
+fn append_record(path: &Path, point: &impl serde::Serialize) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let line = serde_json::to_string(point).map_err(std::io::Error::other)?;
+    writeln!(file, "{line}")
+}
+
+fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+fn format_utc_stamp() -> String {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let fmt =
+        parse_borrowed::<2>("[year][month][day]-[hour][minute][second]").expect("valid format");
+    now.format(&fmt).unwrap_or_else(|_| format!("{}", now_ms()))
+}
+
+async fn stitch_timelapse(run_dir: &Path) -> bool {
+    let out = run_dir.join("timelapse.mp4");
+    let pattern = run_dir.join("frames/frame_%06d.jpg");
+    let output = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-framerate",
+            &pmttm_core::TIMELAPSE_FPS.to_string(),
+            "-i",
+        ])
+        .arg(&pattern)
+        .args([
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "24",
+            "-movflags",
+            "+faststart",
+            "-y",
+        ])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    match output {
+        Ok(res) if res.status.success() => true,
+        Ok(res) => {
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            warn!(
+                status = ?res.status,
+                dir = %run_dir.display(),
+                stderr = %stderr.trim(),
+                "ffmpeg timelapse stitch failed"
+            );
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to invoke ffmpeg for timelapse");
+            false
+        }
+    }
+}

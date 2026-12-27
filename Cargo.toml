@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pmttm-core",
+    "crates/pmttm-review",
+    "crates/pmttmd",
+    "crates/pmttm-cli",
+    "crates/pmttm-desktop",
+]
+default-members = [
+    "crates/pmttmd",
+    "crates/pmttm-cli",
+    "crates/pmttm-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+repository = "https://github.com/aortez/pmttm"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+pmttm-core = { path = "crates/pmttm-core" }
+pmttm-review = { path = "crates/pmttm-review" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process", "signal"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

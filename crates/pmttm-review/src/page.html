@@ -1,0 +1,72 @@
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file: blob:; media-src 'self' file: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Print review · pmttm</title>
+  <style>/* CSS */</style>
+</head>
+<body>
+  <header>
+    <div class="wrap row">
+      <div class="group brand">
+        <svg width="27" height="27" viewBox="0 0 28 28" aria-hidden="true" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2">
+          <path d="M2 8 14 2 26 8 14 14Z" fill="currentColor" fill-opacity=".25"/>
+          <path d="m2 14 12 6 12-6M2 20l12 6 12-6"/>
+        </svg>
+        <b>Print review</b><span id="project"></span>
+      </div>
+      <span id="outcome"></span>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Open this review in a browser with JavaScript enabled.</noscript>
+    <div class="summary row">
+      <div class="heading"><h1 id="title"></h1><div id="subtitle" class="sub"></div></div>
+      <dl id="stats"></dl>
+    </div>
+    <aside id="warnings" hidden></aside>
+    <section id="empty" class="pad" hidden>
+      <h2>Run details only</h2>
+      <div class="sub">No frames, recordings, notes or samples were saved for this run.</div>
+    </section>
+    <div class="main">
+      <section id="viewer" hidden>
+        <div class="row pad"><h2>Recording</h2><nav class="group" id="sources" aria-label="Recording source"></nav></div>
+        <video id="player" controls muted playsinline preload="metadata" hidden></video>
+        <div id="stills" hidden>
+          <img id="photo" alt="Printer at the selected frame">
+          <div class="row pad">
+            <label id="frame-number" for="frame"></label>
+            <input type="range" id="frame" min="0" value="0">
+          </div>
+        </div>
+        <div id="caption-row" class="group pad">
+          <label id="speedbox" hidden>Speed
+            <select id="speed"><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+          </label>
+          <span class="sub" id="caption"></span>
+        </div>
+      </section>
+      <section id="journal" class="pad" hidden>
+        <div class="row"><h2>Run notes</h2><span class="sub" id="note-count"></span></div>
+        <div id="notes"></div>
+      </section>
+    </div>
+    <section id="telemetry" class="pad" hidden>
+      <div class="row"><h2>Telemetry</h2><nav id="metrics" class="group" aria-label="Telemetry series"></nav></div>
+      <div class="row" id="readout">
+        <strong id="elapsed"></strong>
+        <div class="group" id="values"></div>
+        <span class="sub" id="state"></span>
+      </div>
+      <canvas id="plot" aria-label="Telemetry chart over the course of the print"></canvas>
+      <input type="range" id="time" aria-label="Elapsed print time in seconds" min="0" step="0.1" value="0">
+      <div class="row sub"><span id="hint"></span><span>Values use the nearest sample.</span></div>
+    </section>
+    <div id="sections"></div>
+    <footer class="row sub">
+      <div class="group"><span id="filename"></span><span id="downloads" class="group"></span></div>
+      <span id="source"></span>
+    </footer>
+  </main>

@@ -1,0 +1,246 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pmttm_core::{AddNoteRequest, PmttmClient, RunOutcome, SafetyUpdateRequest, StartPrintRequest};
+use pmttmd::backend::MockPrinterBackend;
+use pmttmd::camera::{CameraHub, CameraSource};
+use pmttmd::recorder::RunRecorder;
+use pmttmd::server::{AppState, router};
+use reqwest::StatusCode;
+use tokio::net::TcpListener;
+
+async fn spawn_test_daemon(
+    progress_per_poll: f64,
+) -> (PmttmClient, Arc<AppState>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(progress_per_poll));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::new(tmp.path()).expect("recorder");
+    let state = AppState::new(backend, camera, recorder);
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let app = router(Arc::clone(&state));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    (client, state, tmp)
+}
+
+async fn wait_for_review(dir: &std::path::Path, expected: &str) {
+    let path = dir.join(pmttm_review::REVIEW_FILE);
+    for _ in 0..100 {
+        if std::fs::read_to_string(&path).is_ok_and(|page| page.contains(expected)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("{} did not contain {expected}", path.display());
+}
+
+#[tokio::test]
+async fn safety_gate_and_full_recorded_print_lifecycle() {
+    let (client, state, tmp) = spawn_test_daemon(20.0).await;
+
+    let health = client.health().await.expect("health");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.backend, "mock");
+    assert!(health.printer_reachable);
+
+    let files = client.list_files(None).await.expect("files");
+    assert!(files.files.len() >= 2);
+
+    // Upload a new test .bgcode file.
+    let up = client
+        .upload_file("cube.bgcode", Bytes::from_static(b"BGCO_TEST_DATA"), true)
+        .await
+        .expect("upload");
+    assert_eq!(up.remote_path, "cube.bgcode");
+    assert_eq!(up.bytes, 14);
+
+    // Snapshot returns a genuine JPEG payload.
+    let snap = client.snapshot().await.expect("snapshot");
+    assert!(snap.starts_with(&[0xFF, 0xD8]));
+    assert!(snap.ends_with(&[0xFF, 0xD9]));
+
+    // Disarmed start is refused with 403.
+    let err = client
+        .start_print(&StartPrintRequest {
+            path: "cube.bgcode".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect_err("disarmed must fail");
+    match err {
+        pmttm_core::ClientError::Api { status, .. } => assert_eq!(status, StatusCode::FORBIDDEN),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // Arming without confirming bed_clear is refused with 409.
+    let safety = client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: None,
+        })
+        .await
+        .expect("arm");
+    assert!(safety.armed);
+
+    let err = client
+        .start_print(&StartPrintRequest {
+            path: "cube.bgcode".into(),
+            bed_clear: false,
+        })
+        .await
+        .expect_err("missing bed_clear must fail");
+    match err {
+        pmttm_core::ClientError::Api { status, .. } => assert_eq!(status, StatusCode::CONFLICT),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // Armed + bed_clear starts the print and opens an active recording run.
+    let started = client
+        .start_print(&StartPrintRequest {
+            path: "cube.bgcode".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start print");
+    assert!(started.ok);
+
+    let st = client.status().await.expect("status");
+    assert_eq!(st.printer.state, "PRINTING");
+    let rec = st.recording.expect("active recording");
+    let run_id = rec.run_id.clone();
+
+    // Pause and resume round-trip.
+    client.pause_job().await.expect("pause");
+    assert_eq!(client.status().await.expect("st").printer.state, "PAUSED");
+    client.resume_job().await.expect("resume");
+    assert_eq!(client.status().await.expect("st").printer.state, "PRINTING");
+
+    // Advance mock polls to completion.
+    for _ in 0..4 {
+        state.refresh_poll().await.expect("poll");
+    }
+    let final_st = client.status().await.expect("final status");
+    assert_eq!(final_st.printer.state, "FINISHED");
+    assert!(final_st.recording.is_none());
+
+    // Wait briefly for background ffmpeg timelapse stitching to complete.
+    let mut detail = client.get_run(&run_id).await.expect("run detail");
+    for _ in 0..20 {
+        if detail.run.timelapse_ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        detail = client.get_run(&run_id).await.expect("run detail");
+    }
+    assert_eq!(detail.run.outcome, RunOutcome::Finished);
+    assert!(detail.run.frame_count >= 2);
+    assert!(!detail.frames.is_empty());
+    assert!(
+        detail.run.timelapse_ready,
+        "expected timelapse.mp4 to stitch"
+    );
+    let dir = tmp.path().join("runs").join(&run_id);
+    wait_for_review(&dir, r#""timelapse_fps":12"#).await;
+    let times = std::fs::read_to_string(dir.join("frames.ndjson")).unwrap();
+    let names: Vec<_> = times
+        .lines()
+        .map(|line| {
+            let capture = serde_json::from_str::<pmttm_core::FrameTime>(line).unwrap();
+            assert!(capture.timestamp_ms > 0);
+            capture.name
+        })
+        .collect();
+    assert_eq!(names, detail.frames);
+
+    let telem = client.get_telemetry(&run_id).await.expect("telemetry");
+    assert!(telem.points.len() >= 2);
+
+    let updated = client
+        .add_note(
+            &run_id,
+            &AddNoteRequest {
+                author: Some("operator".into()),
+                text: "clean first layer".into(),
+                outcome: None,
+                rating: Some(5),
+            },
+        )
+        .await
+        .expect("add note");
+    assert_eq!(updated.rating, Some(5));
+    assert_eq!(updated.notes.len(), 1);
+    assert_eq!(updated.notes[0].text, "clean first layer");
+    wait_for_review(&dir, "clean first layer").await;
+
+    let runs = client.list_runs().await.expect("list runs");
+    assert_eq!(runs.runs.len(), 1);
+    assert_eq!(runs.runs[0].id, run_id);
+}
+
+#[tokio::test]
+async fn stop_is_allowed_even_when_disarmed() {
+    let (client, state, _tmp) = spawn_test_daemon(10.0).await;
+
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: false,
+        })
+        .await
+        .expect("start");
+
+    // Disarm while printing; emergency stop must still succeed.
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(false),
+            bed_clear: None,
+        })
+        .await
+        .expect("disarm");
+    let stopped = client.stop_job().await.expect("emergency stop");
+    assert!(stopped.ok);
+    state.refresh_poll().await.expect("poll");
+
+    let runs = client.list_runs().await.expect("runs");
+    assert_eq!(runs.runs.len(), 1);
+    assert_eq!(runs.runs[0].outcome, RunOutcome::Stopped);
+}
+
+#[tokio::test]
+async fn camera_free_print_still_gets_a_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = RunRecorder::new(tmp.path()).unwrap();
+    let camera = CameraHub::new(CameraSource::Disabled, Duration::from_secs(30));
+    let mut poll = pmttmd::backend::PrinterPoll {
+        printer: pmttm_core::PrinterStatus::default(),
+        job: None,
+        storage: pmttm_core::StorageInfo::default(),
+    };
+    poll.printer.state = "PRINTING".into();
+    recorder.on_poll(&poll, &camera).await;
+    let id = recorder.active_summary().await.unwrap().run_id;
+    let dir = tmp.path().join("runs").join(&id);
+    pmttm_review::set_content(&dir, "operator", br#"{"title":"No camera here"}"#).unwrap();
+    poll.printer.state = "ERROR".into();
+    recorder.on_poll(&poll, &camera).await;
+    wait_for_review(&dir, "No camera here").await;
+    let run = recorder.get_run(&id).unwrap().run;
+    assert_eq!(run.outcome, RunOutcome::Failed);
+    assert_eq!(run.frame_count, 0);
+    assert!(!run.timelapse_ready);
+}

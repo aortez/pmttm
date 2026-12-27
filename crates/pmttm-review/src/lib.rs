@@ -1,0 +1,276 @@
+//! Offline print reviews shared by the recorder, CLI and desktop.
+mod content;
+mod render;
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Error, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use pmttm_core::{FrameTime, RunMetadata, TIMELAPSE_FPS, TelemetryPoint};
+use serde::{Serialize, de::DeserializeOwned};
+
+use content::Content;
+pub use content::set_content;
+
+pub const REVIEW_FILE: &str = "pmttm-review.html";
+
+#[derive(Serialize)]
+pub struct Report {
+    pub id: String,
+    pub path: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Review {
+    run: RunMetadata,
+    samples: Vec<TelemetryPoint>,
+    frames: Vec<Frame>,
+    estimated_times: bool,
+    timelapse_fps: Option<u32>,
+    content: Content,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Frame {
+    path: String,
+    at_s: f64,
+}
+
+fn invalid(message: impl ToString) -> Error {
+    Error::new(ErrorKind::InvalidData, message.to_string())
+}
+
+fn metadata(dir: &Path) -> io::Result<RunMetadata> {
+    let path = dir.join("run.json");
+    if path.is_symlink() || !path.is_file() {
+        return Err(invalid(format!("missing or invalid {}", path.display())));
+    }
+    let run: RunMetadata = serde_json::from_reader(File::open(&path)?)
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    if dir.file_name() != Some(run.id.as_ref()) {
+        return Err(invalid("run ID does not match its directory"));
+    }
+    Ok(run)
+}
+
+/// Choose the newest recorded start time, regardless of the file name or last edit.
+pub fn find_run(data_dir: &Path, id: &str) -> io::Result<PathBuf> {
+    let root = data_dir.join("runs").canonicalize().map_err(|e| {
+        Error::new(
+            e.kind(),
+            format!("{}: {e}", data_dir.join("runs").display()),
+        )
+    })?;
+    if id == "latest" {
+        let mut newest = None;
+        for item in fs::read_dir(&root)? {
+            let item = item?;
+            if item.file_type()?.is_dir()
+                && let Ok(run) = metadata(&item.path())
+            {
+                let key = (run.started_at_ms, item.path());
+                if newest.as_ref().is_none_or(|old| key > *old) {
+                    newest = Some(key);
+                }
+            }
+        }
+        return newest
+            .map(|(_, path)| path)
+            .ok_or_else(|| invalid("no recorded runs found"));
+    }
+    if id.is_empty() || id == "." || id.contains("..") || id.contains(['/', '\\', ':']) {
+        return Err(invalid("expected a run ID"));
+    }
+    let path = root.join(id);
+    if !path.is_dir() || path.is_symlink() {
+        return Err(invalid(format!("local run '{id}' not found")));
+    }
+    metadata(&path)?;
+    Ok(path)
+}
+
+/// Assets always resolve inside this run, including for the portable export.
+fn asset(dir: &Path, name: &str, kind: &str) -> io::Result<&'static str> {
+    let mut path = dir.to_owned();
+    for part in name.split('/') {
+        if matches!(part, "" | "." | "..") || part.contains(['\\', ':']) {
+            return Err(invalid(format!("invalid media path '{name}'")));
+        }
+        path.push(part);
+        if path.is_symlink() {
+            return Err(invalid(format!("symlink in media path '{name}'")));
+        }
+    }
+    if !path.is_file() {
+        return Err(invalid(format!("missing media '{name}'")));
+    }
+    let ext = path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "gif" => "image/gif",
+        "webm" => "video/webm",
+        "mp4" => "video/mp4",
+        _ => return Err(invalid(format!("unsupported media '{name}'"))),
+    };
+    if !mime.starts_with(kind) {
+        return Err(invalid(format!("wrong media type for '{name}'")));
+    }
+    Ok(mime)
+}
+
+fn records<T: DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> io::Result<Vec<T>> {
+    let path = dir.join(name);
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    if path.is_symlink() || !path.is_file() {
+        return Err(invalid(format!("expected a regular file for {name}")));
+    }
+    let mut rows = Vec::new();
+    let mut skipped = 0;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            match serde_json::from_str(&line) {
+                Ok(pt) => rows.push(pt),
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+    if skipped > 0 {
+        warnings.push(format!("Skipped {skipped} unreadable rows in {name}."));
+    }
+    Ok(rows)
+}
+
+impl Review {
+    fn read(dir: &Path) -> io::Result<Self> {
+        let run = metadata(dir)?;
+        let mut warnings = Vec::new();
+        let mut samples = records::<TelemetryPoint>(dir, "telemetry.ndjson", &mut warnings)?;
+        samples.sort_by_key(|x| x.timestamp_ms);
+        if (samples.len() as u64) < run.sample_count {
+            warnings.push(format!(
+                "Found {} of {} recorded samples.",
+                samples.len(),
+                run.sample_count
+            ));
+        }
+        let times: BTreeMap<_, _> = records::<FrameTime>(dir, "frames.ndjson", &mut warnings)?
+            .into_iter()
+            .map(|f| (f.name, f.timestamp_ms))
+            .collect();
+        let mut frames = Vec::new();
+        let mut estimated_times = false;
+        let photos = dir.join("frames");
+        if photos.is_dir() && !photos.is_symlink() {
+            for entry in fs::read_dir(&photos)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !entry.file_type()?.is_file()
+                    || !name.starts_with("frame_")
+                    || !name.ends_with(".jpg")
+                {
+                    continue;
+                }
+                let at_ms = match times.get(&name) {
+                    Some(t) => *t,
+                    None => {
+                        estimated_times = true;
+                        entry
+                            .metadata()?
+                            .modified()?
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64
+                    }
+                };
+                let end = run.ended_at_ms.unwrap_or(i64::MAX).max(run.started_at_ms);
+                frames.push(Frame {
+                    path: format!("frames/{name}"),
+                    at_s: at_ms
+                        .clamp(run.started_at_ms, end)
+                        .saturating_sub(run.started_at_ms) as f64
+                        / 1000.0,
+                });
+            }
+        }
+        frames.sort_by(|a, b| a.path.cmp(&b.path));
+        if frames.len() as u64 != run.frame_count {
+            warnings.push(format!(
+                "Found {} of {} recorded frames.",
+                frames.len(),
+                run.frame_count
+            ));
+        }
+        let timelapse_fps = if run.timelapse_ready {
+            match asset(dir, "timelapse.mp4", "video/") {
+                Ok(_) => Some(TIMELAPSE_FPS),
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let content = Content::load(dir, &mut warnings)?;
+        Ok(Self {
+            run,
+            samples,
+            frames,
+            estimated_times,
+            timelapse_fps,
+            content,
+            warnings,
+        })
+    }
+}
+
+/// With no output override, only replace our own generated sibling of run.json.
+/// An explicit destination is a new, portable snapshot containing the media too.
+pub fn generate(dir: &Path, output: Option<&Path>) -> io::Result<Report> {
+    // A background stitch, a note and an interactive rebuild can finish together.
+    // Lock the stable directory rather than a file replaced by atomic rename.
+    #[cfg(unix)]
+    let _lock = if output.is_none() {
+        let directory = File::open(dir)?;
+        directory.lock()?;
+        Some(directory)
+    } else {
+        None
+    };
+    let review = Review::read(dir)?;
+    let path = render::write(dir, output, &review)?;
+    Ok(Report {
+        id: review.run.id,
+        path,
+        warnings: review.warnings,
+    })
+}
+
+pub fn open(path: &Path) -> io::Result<()> {
+    let status = std::process::Command::new("xdg-open")
+        .arg(path.canonicalize()?)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::other(format!("xdg-open exited with {status}")))
+    }
+}

@@ -1,0 +1,483 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use pmttm_core::{
+    ActionResponse, AddNoteRequest, ErrorResponse, FileListResponse, HealthResponse, PrinterStatus,
+    RunDetailResponse, RunListResponse, RunMetadata, SafetyState, SafetyUpdateRequest,
+    StartPrintRequest, StatusResponse, StorageInfo, TelemetryResponse, UploadResponse,
+};
+use serde::Deserialize;
+use tokio::sync::RwLock;
+use tokio_stream::wrappers::ReceiverStream;
+use tower_http::trace::TraceLayer;
+use tracing::warn;
+
+use crate::backend::{BackendError, PrinterBackend, PrinterPoll};
+use crate::camera::{CameraHub, now_ms};
+use crate::recorder::RunRecorder;
+
+const BED_CLEAR_TTL_MS: i64 = 15 * 60 * 1000;
+const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+pub struct AppState {
+    pub backend: Arc<dyn PrinterBackend>,
+    pub camera: Arc<CameraHub>,
+    pub recorder: Arc<RunRecorder>,
+    pub safety: RwLock<SafetyState>,
+    pub latest: RwLock<CachedPoll>,
+}
+
+#[derive(Clone, Default)]
+pub struct CachedPoll {
+    pub timestamp_ms: i64,
+    pub reachable: bool,
+    pub last_error: Option<String>,
+    pub poll: Option<PrinterPoll>,
+}
+
+impl AppState {
+    pub fn new(
+        backend: Arc<dyn PrinterBackend>,
+        camera: Arc<CameraHub>,
+        recorder: Arc<RunRecorder>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            camera,
+            recorder,
+            safety: RwLock::new(SafetyState::default()),
+            latest: RwLock::new(CachedPoll::default()),
+        })
+    }
+
+    pub async fn refresh_poll(self: &Arc<Self>) -> Result<PrinterPoll, BackendError> {
+        let now = now_ms();
+        match self.backend.poll().await {
+            Ok(poll) => {
+                self.recorder.on_poll(&poll, &self.camera).await;
+                let mut guard = self.latest.write().await;
+                guard.timestamp_ms = now;
+                guard.reachable = true;
+                guard.last_error = None;
+                guard.poll = Some(poll.clone());
+                Ok(poll)
+            }
+            Err(err) => {
+                warn!(error = %err, "printer poll failed");
+                let mut guard = self.latest.write().await;
+                guard.timestamp_ms = now;
+                guard.reachable = false;
+                guard.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn spawn_poller(self: Arc<Self>, interval: Duration) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                let _ = self.refresh_poll().await;
+            }
+        });
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(get_health))
+        .route("/api/v1/status", get(get_status))
+        .route("/api/v1/files", get(get_files))
+        .route("/api/v1/files/thumbnail", get(get_thumbnail))
+        .route(
+            "/api/v1/files/upload",
+            post(post_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/api/v1/safety", post(post_safety))
+        .route("/api/v1/print/start", post(post_start_print))
+        .route("/api/v1/job/pause", post(post_pause))
+        .route("/api/v1/job/resume", post(post_resume))
+        .route("/api/v1/job/stop", post(post_stop))
+        .route("/api/v1/camera/snapshot.jpg", get(get_snapshot))
+        .route("/api/v1/camera/mjpeg", get(get_mjpeg))
+        .route("/api/v1/runs", get(get_runs))
+        .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/telemetry", get(get_run_telemetry))
+        .route("/api/v1/runs/{id}/frames/{frame}", get(get_run_frame))
+        .route("/api/v1/runs/{id}/timelapse.mp4", get(get_run_timelapse))
+        .route("/api/v1/runs/{id}/notes", post(post_run_note))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(ErrorResponse { error: msg.into() })).into_response()
+}
+
+fn backend_error_response(err: BackendError) -> Response {
+    match err {
+        BackendError::InvalidPath(m) => api_error(StatusCode::BAD_REQUEST, m),
+        BackendError::NotFound(m) => api_error(StatusCode::NOT_FOUND, m),
+        BackendError::Conflict(m) => api_error(StatusCode::CONFLICT, m),
+        BackendError::Api { status, message } => api_error(status, message),
+        BackendError::Http(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn get_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let latest = state.latest.read().await;
+    let active_run_id = state.recorder.active_summary().await.map(|r| r.run_id);
+    Json(HealthResponse {
+        status: "ok".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        backend: state.backend.kind().into(),
+        printer_reachable: latest.reachable,
+        camera_streaming: state.camera.is_streaming(),
+        active_run_id,
+    })
+}
+
+async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
+    // If no poll has happened yet, attempt one inline so the very first request has live data.
+    if state.latest.read().await.timestamp_ms == 0 {
+        let _ = state.refresh_poll().await;
+    }
+    let latest = state.latest.read().await.clone();
+    let camera = state.camera.status().await;
+    let recording = state.recorder.active_summary().await;
+    let safety = state.safety.read().await.clone();
+    let (printer, job, storage) = match latest.poll {
+        Some(p) => (p.printer, p.job, p.storage),
+        None => (
+            PrinterStatus {
+                state: "OFFLINE".into(),
+                ..Default::default()
+            },
+            None,
+            StorageInfo::default(),
+        ),
+    };
+    Json(StatusResponse {
+        timestamp_ms: latest.timestamp_ms,
+        backend: state.backend.kind().into(),
+        printer_reachable: latest.reachable,
+        last_printer_error: latest.last_error,
+        printer,
+        job,
+        storage,
+        camera,
+        recording,
+        safety,
+    })
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    path: Option<String>,
+}
+
+async fn get_files(State(state): State<Arc<AppState>>, Query(q): Query<FilesQuery>) -> Response {
+    match state.backend.list_files(q.path.as_deref()).await {
+        Ok(files) => Json(FileListResponse {
+            storage: "usb".into(),
+            path: q.path.unwrap_or_default(),
+            files,
+        })
+        .into_response(),
+        Err(err) => backend_error_response(err),
+    }
+}
+
+async fn get_thumbnail(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(path) = params.get("path") else {
+        return api_error(StatusCode::BAD_REQUEST, "missing query param 'path'");
+    };
+    match state.backend.thumbnail(path).await {
+        Ok((bytes, ct)) => ([(header::CONTENT_TYPE, ct)], bytes).into_response(),
+        Err(err) => backend_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    name: String,
+    #[serde(default = "default_true")]
+    overwrite: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn post_upload(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> Response {
+    if body.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "upload body is empty");
+    }
+    let len = body.len();
+    match state.backend.upload_file(&q.name, body, q.overwrite).await {
+        Ok(remote_path) => Json(UploadResponse {
+            ok: true,
+            remote_path,
+            bytes: len,
+        })
+        .into_response(),
+        Err(err) => backend_error_response(err),
+    }
+}
+
+async fn post_safety(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SafetyUpdateRequest>,
+) -> Json<SafetyState> {
+    let mut safety = state.safety.write().await;
+    if let Some(armed) = req.armed {
+        safety.armed = armed;
+    }
+    if let Some(bed_clear) = req.bed_clear {
+        safety.bed_clear_confirmed_at_ms = if bed_clear { Some(now_ms()) } else { None };
+    }
+    Json(safety.clone())
+}
+
+async fn post_start_print(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartPrintRequest>,
+) -> Response {
+    let now = now_ms();
+    {
+        let safety = state.safety.read().await;
+        if !safety.armed {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "printer is disarmed; arm safety via POST /api/v1/safety before starting a print",
+            );
+        }
+        let recent_confirm = safety
+            .bed_clear_confirmed_at_ms
+            .is_some_and(|ts| now.saturating_sub(ts) <= BED_CLEAR_TTL_MS);
+        if !req.bed_clear && !recent_confirm {
+            return api_error(
+                StatusCode::CONFLICT,
+                "bed clear confirmation required (pass bed_clear=true or confirm via /api/v1/safety)",
+            );
+        }
+    }
+
+    let poll = match state.refresh_poll().await {
+        Ok(p) => p,
+        Err(err) => return backend_error_response(err),
+    };
+    if !poll.printer.is_ready_to_start() {
+        return api_error(
+            StatusCode::CONFLICT,
+            format!(
+                "printer state is {}; must be IDLE, FINISHED, or STOPPED to start a print",
+                poll.printer.normalized_state()
+            ),
+        );
+    }
+
+    if let Err(err) = state.backend.start_print(&req.path).await {
+        return backend_error_response(err);
+    }
+
+    // Consume bed-clear confirmation so a later job requires fresh confirmation.
+    state.safety.write().await.bed_clear_confirmed_at_ms = None;
+    let _ = state.refresh_poll().await;
+
+    Json(ActionResponse {
+        ok: true,
+        message: format!("started print '{}'", req.path),
+    })
+    .into_response()
+}
+
+async fn active_job_id(state: &Arc<AppState>) -> Result<u64, Response> {
+    let poll = state.refresh_poll().await.map_err(backend_error_response)?;
+    poll.job
+        .map(|j| j.id)
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "no active print job"))
+}
+
+async fn post_pause(State(state): State<Arc<AppState>>) -> Response {
+    let job_id = match active_job_id(&state).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.backend.pause_job(job_id).await {
+        Ok(()) => {
+            let _ = state.refresh_poll().await;
+            Json(ActionResponse {
+                ok: true,
+                message: format!("paused job {job_id}"),
+            })
+            .into_response()
+        }
+        Err(err) => backend_error_response(err),
+    }
+}
+
+async fn post_resume(State(state): State<Arc<AppState>>) -> Response {
+    if !state.safety.read().await.armed {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "printer is disarmed; arm safety before resuming a print",
+        );
+    }
+    let job_id = match active_job_id(&state).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.backend.resume_job(job_id).await {
+        Ok(()) => {
+            let _ = state.refresh_poll().await;
+            Json(ActionResponse {
+                ok: true,
+                message: format!("resumed job {job_id}"),
+            })
+            .into_response()
+        }
+        Err(err) => backend_error_response(err),
+    }
+}
+
+async fn post_stop(State(state): State<Arc<AppState>>) -> Response {
+    let job_id = match active_job_id(&state).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.backend.stop_job(job_id).await {
+        Ok(()) => {
+            let _ = state.refresh_poll().await;
+            Json(ActionResponse {
+                ok: true,
+                message: format!("stopped job {job_id}"),
+            })
+            .into_response()
+        }
+        Err(err) => backend_error_response(err),
+    }
+}
+
+async fn get_snapshot(State(state): State<Arc<AppState>>) -> Response {
+    match state.camera.snapshot(Duration::from_secs(8)).await {
+        Ok(frame) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, "image/jpeg".parse().unwrap());
+            headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            (headers, frame.bytes).into_response()
+        }
+        Err(msg) => api_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+    }
+}
+
+async fn get_mjpeg(State(state): State<Arc<AppState>>) -> Response {
+    let mut rx = state.camera.subscribe();
+    let camera = Arc::clone(&state.camera);
+    let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+
+    tokio::spawn(async move {
+        while let Ok(frame) = rx.recv().await {
+            camera.touch_demand();
+            let header_part = format!(
+                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                frame.bytes.len()
+            );
+            let mut buf = Vec::with_capacity(header_part.len() + frame.bytes.len() + 2);
+            buf.extend_from_slice(header_part.as_bytes());
+            buf.extend_from_slice(&frame.bytes);
+            buf.extend_from_slice(b"\r\n");
+            if tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(stream_rx));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "multipart/x-mixed-replace; boundary=frame".parse().unwrap(),
+    );
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (headers, body).into_response()
+}
+
+async fn get_runs(State(state): State<Arc<AppState>>) -> Json<RunListResponse> {
+    Json(RunListResponse {
+        runs: state.recorder.list_runs(),
+    })
+}
+
+async fn get_run(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.recorder.get_run(&id) {
+        Ok(detail) => Json::<RunDetailResponse>(detail).into_response(),
+        Err(msg) => api_error(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+async fn get_run_telemetry(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.recorder.get_telemetry(&id) {
+        Ok(points) => Json(TelemetryResponse { run_id: id, points }).into_response(),
+        Err(msg) => api_error(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+async fn get_run_frame(
+    State(state): State<Arc<AppState>>,
+    Path((id, frame)): Path<(String, String)>,
+) -> Response {
+    let path = match state.recorder.frame_path(&id, &frame) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::NOT_FOUND, msg),
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_run_timelapse(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let path = match state.recorder.timelapse_path(&id) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::NOT_FOUND, msg),
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "video/mp4")], bytes).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_run_note(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AddNoteRequest>,
+) -> Response {
+    match state.recorder.add_note(&id, req).await {
+        Ok(meta) => Json::<RunMetadata>(meta).into_response(),
+        Err(msg) => {
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_error(status, msg)
+        }
+    }
+}
