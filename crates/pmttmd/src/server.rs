@@ -10,9 +10,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use pmttm_core::{
-    ActionResponse, AddNoteRequest, ErrorResponse, FileListResponse, HealthResponse, PrinterStatus,
-    RunDetailResponse, RunListResponse, RunMetadata, SafetyState, SafetyUpdateRequest,
-    StartPrintRequest, StatusResponse, StorageInfo, TelemetryResponse, UploadResponse,
+    ActionResponse, AddNoteRequest, ErrorResponse, FileListResponse, HealthResponse,
+    InspectBedRequest, PrinterStatus, RunDetailResponse, RunListResponse, RunMetadata, SafetyState,
+    SafetyUpdateRequest, StartPrintRequest, StatusResponse, StorageInfo, TelemetryResponse,
+    UploadResponse,
 };
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -23,7 +24,7 @@ use tracing::warn;
 use crate::backend::{BackendError, PrinterBackend, PrinterPoll};
 use crate::camera::{CameraHub, now_ms};
 use crate::metrics::MetricsHub;
-use crate::recorder::RunRecorder;
+use crate::recorder::{INSPECT_BED_FILENAME, RunRecorder};
 
 const BED_CLEAR_TTL_MS: i64 = 15 * 60 * 1000;
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
@@ -116,6 +117,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/safety", post(post_safety))
         .route("/api/v1/print/start", post(post_start_print))
+        .route("/api/v1/inspect-bed", post(post_inspect_bed))
         .route("/api/v1/job/pause", post(post_pause))
         .route("/api/v1/job/resume", post(post_resume))
         .route("/api/v1/job/stop", post(post_stop))
@@ -324,6 +326,93 @@ async fn post_start_print(
     Json(ActionResponse {
         ok: true,
         message: format!("started print '{}'", req.path),
+    })
+    .into_response()
+}
+
+/// Build a zero-heat, zero-extrusion G-code file that parks the gantry at the
+/// rear-right corner out of the Buddy3D camera sightline without probing Z.
+pub fn build_inspect_bed_gcode(
+    current_z: Option<f64>,
+    target_z: Option<f64>,
+    model: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        "; pmttm zero-heat bed inspection move (no heaters, no extrusion, no Z probe)".to_owned(),
+    ];
+    let model_name = model.unwrap_or("COREONE").trim();
+    if !model_name.is_empty() && !model_name.contains(['"', '\r', '\n']) {
+        lines.push(format!("M862.3 P \"{model_name}\" ; printer model check"));
+    }
+    lines.push("G90 ; absolute positioning".to_owned());
+    lines.push("G28 X Y ; sensorless X/Y home only (never probes Z onto plate)".to_owned());
+    lines.push("G0 X240 Y210 F6000 ; park toolhead at rear-right out of camera view".to_owned());
+
+    // Only command Z when it strictly increases nozzle-to-bed clearance.
+    if let (Some(cur_z), Some(req_z)) = (current_z, target_z)
+        && cur_z.is_finite()
+        && req_z.is_finite()
+    {
+        let clamped_z = req_z.clamp(0.0, 200.0);
+        if clamped_z > cur_z + 1.0 {
+            lines.push(format!(
+                "G0 Z{clamped_z:.1} F1200 ; increase nozzle-to-bed clearance"
+            ));
+        }
+    }
+    lines.push("M400 ; wait for moves to complete".to_owned());
+    lines.join("\n") + "\n"
+}
+
+async fn post_inspect_bed(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<InspectBedRequest>>,
+) -> Response {
+    if !state.safety.read().await.armed {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "printer is disarmed; arm safety via POST /api/v1/safety before running inspect-bed",
+        );
+    }
+
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let poll = match state.refresh_poll().await {
+        Ok(p) => p,
+        Err(err) => return backend_error_response(err),
+    };
+    if !poll.printer.is_ready_to_start() {
+        return api_error(
+            StatusCode::CONFLICT,
+            format!(
+                "printer state is {}; must be IDLE, FINISHED, or STOPPED to run inspect-bed",
+                poll.printer.normalized_state()
+            ),
+        );
+    }
+
+    let gcode = build_inspect_bed_gcode(poll.printer.axis_z, req.target_z, req.model.as_deref());
+    let remote_path = match state
+        .backend
+        .upload_file(INSPECT_BED_FILENAME, Bytes::from(gcode), true)
+        .await
+    {
+        Ok(path) => path,
+        Err(err) => return backend_error_response(err),
+    };
+
+    state
+        .recorder
+        .suppress_utility_job(&remote_path, Duration::from_secs(120))
+        .await;
+
+    if let Err(err) = state.backend.start_print(&remote_path).await {
+        return backend_error_response(err);
+    }
+    let _ = state.refresh_poll().await;
+
+    Json(ActionResponse {
+        ok: true,
+        message: format!("started zero-heat bed inspection ({remote_path})"),
     })
     .into_response()
 }

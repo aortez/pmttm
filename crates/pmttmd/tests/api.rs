@@ -379,3 +379,59 @@ async fn udp_metrics_populates_filament_sensors_and_xy_position() {
     assert_eq!(status.printer.axis_x, Some(125.4));
     assert_eq!(status.printer.axis_y, Some(88.2));
 }
+
+#[test]
+fn inspect_bed_gcode_never_heats_extrudes_or_probes_z() {
+    let gcode = pmttmd::server::build_inspect_bed_gcode(Some(15.0), Some(150.0), None);
+    assert!(gcode.contains("M862.3 P \"COREONE\""));
+    assert!(gcode.contains("G28 X Y"));
+    assert!(gcode.contains("G0 X240 Y210"));
+    assert!(gcode.contains("G0 Z150.0"));
+    for forbidden in ["M104", "M109", "M140", "M190", "G28 Z", "G28\n", " E"] {
+        assert!(
+            !gcode.contains(forbidden),
+            "inspect-bed gcode must not contain {forbidden:?}:\n{gcode}"
+        );
+    }
+
+    // Never reduces Z clearance when bed is already lowered.
+    let lowered = pmttmd::server::build_inspect_bed_gcode(Some(168.1), Some(150.0), None);
+    assert!(!lowered.contains("G0 Z"));
+}
+
+#[tokio::test]
+async fn inspect_bed_requires_arming_and_does_not_create_recorded_run() {
+    let (client, state, _tmp) = spawn_test_daemon(50.0).await;
+
+    // Refused when disarmed.
+    let err = client
+        .inspect_bed(&pmttm_core::InspectBedRequest::default())
+        .await
+        .expect_err("disarmed inspect-bed must fail");
+    match err {
+        pmttm_core::ClientError::Api { status, .. } => assert_eq!(status, StatusCode::FORBIDDEN),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // Armed without bed_clear succeeds and does not pollute recorded runs.
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: None,
+        })
+        .await
+        .expect("arm");
+    let resp = client
+        .inspect_bed(&pmttm_core::InspectBedRequest {
+            target_z: Some(150.0),
+            model: None,
+        })
+        .await
+        .expect("inspect-bed");
+    assert!(resp.ok);
+
+    for _ in 0..3 {
+        state.refresh_poll().await.expect("poll");
+    }
+    assert!(client.list_runs().await.expect("runs").runs.is_empty());
+}

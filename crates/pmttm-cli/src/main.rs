@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
 use pmttm_core::{
-    AddNoteRequest, DEFAULT_DAEMON_URL, PmttmClient, RunOutcome, SafetyUpdateRequest,
-    StartPrintRequest,
+    AddNoteRequest, DEFAULT_DAEMON_URL, InspectBedRequest, PmttmClient, RunOutcome,
+    SafetyUpdateRequest, StartPrintRequest,
 };
 
 #[derive(Parser, Debug)]
@@ -62,6 +62,18 @@ enum Command {
         /// Confirm the build plate is clear and ready for printing.
         #[arg(long)]
         bed_clear: bool,
+    },
+    /// Move gantry out of camera view without heating or Z-probing (requires armed).
+    InspectBed {
+        /// Optional target Z clearance in mm (only increases clearance, max 200 mm).
+        #[arg(long)]
+        target_z: Option<f64>,
+        /// Optional printer model check for M862.3 (defaults to COREONE; empty omits).
+        #[arg(long)]
+        model: Option<String>,
+        /// Wait for the move to settle and save a camera snapshot to this path.
+        #[arg(short, long)]
+        snapshot: Option<PathBuf>,
     },
     /// Pause the active print job.
     Pause,
@@ -306,6 +318,41 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .start_print(&StartPrintRequest { path, bed_clear })
                 .await?;
             if cli.json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", resp.message);
+            }
+        }
+        Command::InspectBed {
+            target_z,
+            model,
+            snapshot,
+        } => {
+            let resp = client
+                .inspect_bed(&InspectBedRequest { target_z, model })
+                .await?;
+            if let Some(dst) = snapshot {
+                for _ in 0..30 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    if let Ok(st) = client.status().await
+                        && st.printer.is_ready_to_start()
+                    {
+                        break;
+                    }
+                }
+                let bytes = client.snapshot().await?;
+                fs::write(&dst, &bytes)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!(
+                        "{}; saved snapshot to {} ({} bytes)",
+                        resp.message,
+                        dst.display(),
+                        bytes.len()
+                    );
+                }
+            } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
                 println!("{}", resp.message);

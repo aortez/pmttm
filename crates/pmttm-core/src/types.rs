@@ -161,6 +161,14 @@ pub struct StartPrintRequest {
     pub bed_clear: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InspectBedRequest {
+    /// Optional target Z clearance in mm (strictly moves bed away from nozzle; never lowers clearance).
+    pub target_z: Option<f64>,
+    /// Optional printer model for `M862.3 P "..."` (defaults to `"COREONE"`; empty string omits check).
+    pub model: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionResponse {
     pub ok: bool,
