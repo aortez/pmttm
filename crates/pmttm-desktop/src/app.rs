@@ -94,6 +94,7 @@ pub struct PmttmApp {
     action_banner: Option<(bool, String)>,
 
     thumbnails: BTreeMap<String, TextureHandle>,
+    thumbnail_order: VecDeque<String>,
     thumbnails_requested: BTreeSet<String>,
 
     selected_run_id: Option<String>,
@@ -101,6 +102,7 @@ pub struct PmttmApp {
     selected_run_telemetry: Vec<TelemetryPoint>,
     run_frame_index: usize,
     run_frame_textures: BTreeMap<String, TextureHandle>,
+    run_frame_order: VecDeque<String>,
     run_frame_requested: BTreeSet<String>,
     note_draft: String,
     note_rating: u8,
@@ -138,12 +140,14 @@ impl PmttmApp {
             upload_path_input: String::new(),
             action_banner: None,
             thumbnails: BTreeMap::new(),
+            thumbnail_order: VecDeque::new(),
             thumbnails_requested: BTreeSet::new(),
             selected_run_id: None,
             selected_run: None,
             selected_run_telemetry: Vec::new(),
             run_frame_index: 0,
             run_frame_textures: BTreeMap::new(),
+            run_frame_order: VecDeque::new(),
             run_frame_requested: BTreeSet::new(),
             note_draft: String::new(),
             note_rating: 5,
@@ -229,7 +233,12 @@ impl PmttmApp {
                 WorkerEvent::LiveFrame(Ok(img)) => {
                     self.live_camera_error = None;
                     self.live_frame_meta = Some((img.width, img.height, img.bytes_len));
-                    self.live_texture = Some(upload_texture(ctx, "pmttm_live_camera", &img));
+                    update_or_upload_texture(
+                        ctx,
+                        &mut self.live_texture,
+                        "pmttm_live_camera",
+                        &img,
+                    );
                 }
                 WorkerEvent::LiveFrame(Err(err)) => {
                     self.live_camera_error = Some(err);
@@ -239,7 +248,14 @@ impl PmttmApp {
                     image: Ok(img),
                 } => {
                     let tex = upload_texture(ctx, &format!("pmttm_run_frame_{key}"), &img);
-                    self.run_frame_textures.insert(key, tex);
+                    insert_bounded_texture(
+                        &mut self.run_frame_textures,
+                        &mut self.run_frame_order,
+                        &mut self.run_frame_requested,
+                        key,
+                        tex,
+                        MAX_RUN_FRAME_TEXTURES,
+                    );
                 }
                 WorkerEvent::RunFrame { .. } => {}
                 WorkerEvent::Thumbnail {
@@ -247,7 +263,14 @@ impl PmttmApp {
                     image: Ok(img),
                 } => {
                     let tex = upload_texture(ctx, &format!("pmttm_thumb_{path}"), &img);
-                    self.thumbnails.insert(path, tex);
+                    insert_bounded_texture(
+                        &mut self.thumbnails,
+                        &mut self.thumbnail_order,
+                        &mut self.thumbnails_requested,
+                        path,
+                        tex,
+                        MAX_THUMBNAIL_TEXTURES,
+                    );
                 }
                 WorkerEvent::Thumbnail { .. } => {}
                 WorkerEvent::Action(Ok(msg)) => {
@@ -1141,6 +1164,9 @@ impl PmttmApp {
             pmttm_chat_theme().apply(&ctx);
             self.theme_applied = true;
         }
+        if let Some(worker) = &self.worker {
+            worker.mark_ui_active(self.tab == WorkbenchTab::Live);
+        }
         self.drain_worker_events(&ctx);
         if !self.chat.open {
             self.chat.poll_background(&ctx);
@@ -1233,8 +1259,81 @@ fn outcome_pill(ui: &mut Ui, outcome: RunOutcome) {
     pill(ui, label, col);
 }
 
+const MAX_RUN_FRAME_TEXTURES: usize = 16;
+const MAX_THUMBNAIL_TEXTURES: usize = 128;
+
+fn update_or_upload_texture(
+    ctx: &egui::Context,
+    slot: &mut Option<TextureHandle>,
+    name: &str,
+    img: &DecodedImage,
+) {
+    let color =
+        ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
+    if let Some(existing) = slot.as_mut() {
+        existing.set(color, TextureOptions::LINEAR);
+    } else {
+        *slot = Some(ctx.load_texture(name, color, TextureOptions::LINEAR));
+    }
+}
+
+fn insert_bounded_texture<T>(
+    map: &mut BTreeMap<String, T>,
+    order: &mut VecDeque<String>,
+    requested: &mut BTreeSet<String>,
+    key: String,
+    value: T,
+    max_entries: usize,
+) {
+    if map.contains_key(&key) {
+        order.retain(|existing| existing != &key);
+    }
+    map.insert(key.clone(), value);
+    order.push_back(key);
+    while map.len() > max_entries {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+            requested.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
 fn upload_texture(ctx: &egui::Context, name: &str, img: &DecodedImage) -> TextureHandle {
     let color =
         ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
     ctx.load_texture(name, color, TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_texture_cache_evicts_oldest_and_clears_requested() {
+        let mut map = BTreeMap::new();
+        let mut order = VecDeque::new();
+        let mut requested = BTreeSet::new();
+
+        for i in 0..24 {
+            let key = format!("run/frame_{i:06}.jpg");
+            requested.insert(key.clone());
+            insert_bounded_texture(
+                &mut map,
+                &mut order,
+                &mut requested,
+                key,
+                i,
+                MAX_RUN_FRAME_TEXTURES,
+            );
+        }
+
+        assert_eq!(map.len(), MAX_RUN_FRAME_TEXTURES);
+        assert_eq!(order.len(), MAX_RUN_FRAME_TEXTURES);
+        assert!(!map.contains_key("run/frame_000000.jpg"));
+        assert!(!requested.contains("run/frame_000000.jpg"));
+        assert!(map.contains_key("run/frame_000023.jpg"));
+        assert!(requested.contains("run/frame_000023.jpg"));
+    }
 }
