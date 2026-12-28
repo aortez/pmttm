@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::types::{
     ActionResponse, AddNoteRequest, ErrorResponse, FileListResponse, HealthResponse,
-    RunDetailResponse, RunListResponse, RunMetadata, SafetyState, SafetyUpdateRequest,
-    StartPrintRequest, StatusResponse, TelemetryResponse, UploadResponse,
+    InspectBedRequest, RunDetailResponse, RunListResponse, RunMetadata, SafetyState,
+    SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryResponse, UploadResponse,
 };
 
 #[derive(Debug, Error)]
@@ -118,6 +118,19 @@ impl PmttmClient {
         let resp = self
             .http
             .post(self.url("/api/v1/print/start"))
+            .json(req)
+            .send()
+            .await?;
+        Self::parse_json(resp).await
+    }
+
+    pub async fn inspect_bed(
+        &self,
+        req: &InspectBedRequest,
+    ) -> Result<ActionResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/inspect-bed"))
             .json(req)
             .send()
             .await?;

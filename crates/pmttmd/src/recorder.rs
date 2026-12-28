@@ -37,9 +37,17 @@ struct ActiveRun {
     last_meta_flush_ms: i64,
 }
 
+pub const INSPECT_BED_FILENAME: &str = "pmttm_inspect_bed.gcode";
+
+struct UtilitySuppression {
+    remote_path: String,
+    expires_at_ms: i64,
+}
+
 pub struct RunRecorder {
     runs_dir: PathBuf,
     active: Mutex<Option<ActiveRun>>,
+    utility_suppression: Mutex<Option<UtilitySuppression>>,
 }
 
 impl RunRecorder {
@@ -49,9 +57,65 @@ impl RunRecorder {
         let recorder = Arc::new(Self {
             runs_dir,
             active: Mutex::new(None),
+            utility_suppression: Mutex::new(None),
         });
         recorder.close_orphaned_runs();
         Ok(recorder)
+    }
+
+    /// Suppress automatic run creation for a short-lived utility job (such as
+    /// zero-heat `inspect-bed`) so it does not pollute recorded print runs.
+    pub async fn suppress_utility_job(&self, remote_path: &str, ttl: Duration) {
+        let mut guard = self.utility_suppression.lock().await;
+        *guard = Some(UtilitySuppression {
+            remote_path: remote_path.to_owned(),
+            expires_at_ms: now_ms() + ttl.as_millis() as i64,
+        });
+    }
+
+    async fn is_suppressed_utility_job(&self, poll: &PrinterPoll, now: i64) -> bool {
+        let is_named_utility = poll.job.as_ref().is_some_and(|job| {
+            [
+                job.file_name.as_deref(),
+                job.display_name.as_deref(),
+                job.file_path.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("pmttm_inspect_bed") || lower.ends_with(INSPECT_BED_FILENAME)
+            })
+        });
+        if is_named_utility {
+            return true;
+        }
+        let mut guard = self.utility_suppression.lock().await;
+        if let Some(sup) = guard.as_ref() {
+            if now > sup.expires_at_ms {
+                *guard = None;
+                return false;
+            }
+            if !poll.printer.is_active_print() {
+                return false;
+            }
+            let path_matches = poll.job.as_ref().is_none_or(|job| {
+                let target = sup.remote_path.to_ascii_lowercase();
+                [
+                    job.file_name.as_deref(),
+                    job.display_name.as_deref(),
+                    job.file_path.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower == target || lower.ends_with(&target) || lower.starts_with("pmttm_")
+                })
+            });
+            return path_matches;
+        }
+        false
     }
 
     fn close_orphaned_runs(&self) {
@@ -95,6 +159,19 @@ impl RunRecorder {
         let can_start_run = state == "PRINTING" || (is_active && poll.job.is_some());
         let incoming_job_id = poll.job.as_ref().map(|j| j.id);
         let now = now_ms();
+
+        if is_active && self.is_suppressed_utility_job(poll, now).await {
+            let guard = self.active.lock().await;
+            if guard.is_none() {
+                return;
+            }
+        }
+        if !is_active {
+            let mut sup = self.utility_suppression.lock().await;
+            if sup.as_ref().is_some_and(|s| now > s.expires_at_ms) {
+                *sup = None;
+            }
+        }
 
         let mut to_finalize: Option<(RunMetadata, PathBuf)> = None;
         let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
