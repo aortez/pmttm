@@ -18,6 +18,9 @@ use crate::chat_dock::{ChatDock, ChatDockConfig, pmttm_chat_theme};
 use crate::worker::{DaemonWorker, DecodedImage, UiCommand, WorkerEvent};
 
 const MAX_TEMP_HISTORY: usize = 120;
+const WORKBENCH_MARGIN: i8 = 12;
+const MIN_CAMERA_WIDTH: f32 = 320.0;
+const MIN_FILES_WIDTH: f32 = 280.0;
 
 const BG_CANVAS: Color32 = Color32::from_rgb(13, 22, 32);
 const BG_PANEL: Color32 = Color32::from_rgb(10, 17, 24);
@@ -258,176 +261,30 @@ impl PmttmApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.spacing_mut().interact_size.y = 31.0;
+        ui.horizontal(|ui| self.render_navigation(ui));
+        ui.add(egui::Separator::default().spacing(1.0));
+
         let state_str = self
             .status
             .as_ref()
             .map(|s| s.printer.normalized_state())
             .unwrap_or_else(|| "CONNECTING".into());
-        let state_color = match state_str.as_str() {
-            "PRINTING" => EMERALD,
-            "PAUSED" | "ATTENTION" => AMBER,
-            "ERROR" | "OFFLINE" => ROSE,
-            "IDLE" | "FINISHED" | "STOPPED" => TEAL,
-            _ => INK_MUTED,
-        };
-
-        let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
-        let bed_clear = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.safety.bed_clear_confirmed_at_ms.is_some());
-        let active_print = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.printer.is_active_print());
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("PMTTM")
-                    .font(FontId::monospace(14.0))
-                    .strong()
-                    .color(TEAL),
-            );
-            ui.label(
-                RichText::new("Prusa CORE One+ Workbench")
-                    .size(13.0)
-                    .color(INK_PRIMARY),
-            );
-            ui.separator();
-
-            // Chat drawer toggle pill
-            let chat_label = if self.chat.open {
-                "Chat".to_owned()
-            } else if let Some(live) = self.chat.live_status() {
-                format!("Chat ({live})")
-            } else if self.chat.is_connected() {
-                "Chat (live)".to_owned()
-            } else {
-                "Chat".to_owned()
-            };
-            if ui.selectable_label(self.chat.open, chat_label).clicked() {
-                self.chat.open = !self.chat.open;
-            }
-            ui.separator();
-
-            if ui
-                .selectable_label(self.tab == WorkbenchTab::Live, "Live Workbench")
-                .clicked()
-            {
-                self.tab = WorkbenchTab::Live;
-            }
-            let runs_label = format!("Recorded Runs ({})", self.runs.len());
-            if ui
-                .selectable_label(self.tab == WorkbenchTab::Runs, runs_label)
-                .clicked()
-            {
-                self.tab = WorkbenchTab::Runs;
-                self.send_cmd(UiCommand::RefreshRuns);
-            }
-
-            ui.separator();
-
-            // Live printer state & temp telemetry pills
-            pill(ui, &state_str, state_color);
-            if let Some(st) = &self.status {
-                let noz = format!(
-                    "Noz {:.1}/{:.0}°C",
-                    st.printer.temp_nozzle.unwrap_or(0.0),
-                    st.printer.target_nozzle.unwrap_or(0.0)
-                );
-                let bed = format!(
-                    "Bed {:.1}/{:.0}°C",
-                    st.printer.temp_bed.unwrap_or(0.0),
-                    st.printer.target_bed.unwrap_or(0.0)
-                );
-                let z = format!("Z {:.2}mm", st.printer.axis_z.unwrap_or(0.0));
-                pill(ui, &noz, ORANGE);
-                pill(ui, &bed, TEAL);
-                pill(ui, &z, INK_SECONDARY);
-                if let Some(rec) = &st.recording {
-                    pill(ui, &format!("REC · {}f", rec.frame_count), ROSE);
-                }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Emergency STOP button (always available when printing/paused)
-                let stop_btn =
-                    egui::Button::new(RichText::new("STOP Print").strong().color(Color32::WHITE))
-                        .fill(Color32::from_rgb(175, 42, 52));
-                if ui
-                    .add_enabled(active_print, stop_btn)
-                    .on_hover_text("Immediately cancel/stop the active print job (never arm-gated)")
-                    .clicked()
-                {
-                    self.send_cmd(UiCommand::Stop);
-                }
-
-                if state_str == "PAUSED" {
-                    if ui
-                        .add_enabled(
-                            armed,
-                            egui::Button::new(RichText::new("Resume").color(EMERALD)),
-                        )
-                        .on_hover_text("Resume paused print (requires Arm Print)")
-                        .clicked()
-                    {
-                        self.send_cmd(UiCommand::Resume);
-                    }
-                } else if ui
-                    .add_enabled(
-                        active_print,
-                        egui::Button::new(RichText::new("Pause").color(AMBER)),
-                    )
-                    .clicked()
-                {
-                    self.send_cmd(UiCommand::Pause);
-                }
-
-                let bed_btn = egui::Button::new(
-                    RichText::new(if bed_clear {
-                        "Bed Clear ✓"
-                    } else {
-                        "Confirm Bed Clear"
-                    })
-                    .color(if bed_clear { EMERALD } else { INK_PRIMARY }),
-                );
-                if ui
-                    .add(bed_btn)
-                    .on_hover_text("Confirm build plate is clear before starting a print")
-                    .clicked()
-                {
-                    self.send_cmd(UiCommand::SetSafety(SafetyUpdateRequest {
-                        armed: None,
-                        bed_clear: Some(!bed_clear),
-                    }));
-                }
-
-                let arm_btn = egui::Button::new(
-                    RichText::new(if armed { "Print Armed" } else { "Disarmed" })
-                        .strong()
-                        .color(if armed {
-                            Color32::from_rgb(20, 26, 20)
-                        } else {
-                            INK_SECONDARY
-                        }),
-                )
-                .fill(if armed {
-                    AMBER
-                } else {
-                    Color32::from_rgb(28, 40, 52)
+        // Lay out the controls first. Only telemetry can scroll if space runs out.
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ui.spacing().interact_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                self.render_print_controls(ui, &state_str);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("pmttm_telemetry")
+                        .min_scrolled_width(0.0)
+                        .show(ui, |ui| self.render_telemetry(ui, &state_str));
                 });
-                if ui
-                    .add(arm_btn)
-                    .on_hover_text("Toggle print-start/resume safety arming on pmttmd")
-                    .clicked()
-                {
-                    self.send_cmd(UiCommand::SetSafety(SafetyUpdateRequest {
-                        armed: Some(!armed),
-                        bed_clear: None,
-                    }));
-                }
-            });
-        });
+            },
+        );
 
         if let Some(err) = &self.status_error {
             ui.add_space(4.0);
@@ -452,21 +309,177 @@ impl PmttmApp {
         }
     }
 
+    fn render_navigation(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("PMTTM")
+                .font(FontId::monospace(14.0))
+                .strong()
+                .color(TEAL),
+        );
+        ui.separator();
+
+        // Chat drawer toggle pill
+        let chat_label = if self.chat.open {
+            "Chat".to_owned()
+        } else if let Some(live) = self.chat.live_status() {
+            format!("Chat ({live})")
+        } else if self.chat.is_connected() {
+            "Chat (live)".to_owned()
+        } else {
+            "Chat".to_owned()
+        };
+        if ui.selectable_label(self.chat.open, chat_label).clicked() {
+            self.chat.open = !self.chat.open;
+        }
+        ui.separator();
+
+        if ui
+            .selectable_label(self.tab == WorkbenchTab::Live, "Live Workbench")
+            .clicked()
+        {
+            self.tab = WorkbenchTab::Live;
+        }
+        let runs_label = format!("Recorded Runs ({})", self.runs.len());
+        if ui
+            .selectable_label(self.tab == WorkbenchTab::Runs, runs_label)
+            .clicked()
+        {
+            self.tab = WorkbenchTab::Runs;
+            self.send_cmd(UiCommand::RefreshRuns);
+        }
+    }
+
+    fn render_telemetry(&self, ui: &mut Ui, state_str: &str) {
+        let state_color = match state_str {
+            "PRINTING" => EMERALD,
+            "PAUSED" | "ATTENTION" => AMBER,
+            "ERROR" | "OFFLINE" => ROSE,
+            "IDLE" | "FINISHED" | "STOPPED" => TEAL,
+            _ => INK_MUTED,
+        };
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        pill(ui, state_str, state_color);
+        if let Some(st) = &self.status {
+            let noz = format!(
+                "Noz {:.1}/{:.0}°C",
+                st.printer.temp_nozzle.unwrap_or(0.0),
+                st.printer.target_nozzle.unwrap_or(0.0)
+            );
+            let bed = format!(
+                "Bed {:.1}/{:.0}°C",
+                st.printer.temp_bed.unwrap_or(0.0),
+                st.printer.target_bed.unwrap_or(0.0)
+            );
+            let z = format!("Z {:.2}mm", st.printer.axis_z.unwrap_or(0.0));
+            pill(ui, &noz, ORANGE);
+            pill(ui, &bed, TEAL);
+            pill(ui, &z, INK_SECONDARY);
+            if let Some(rec) = &st.recording {
+                pill(ui, &format!("REC · {}f", rec.frame_count), ROSE);
+            }
+        }
+    }
+
+    fn render_print_controls(&self, ui: &mut Ui, state_str: &str) {
+        let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
+        let active_print = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.printer.is_active_print());
+
+        let stop_btn =
+            egui::Button::new(RichText::new("STOP Print").strong().color(Color32::WHITE))
+                .fill(Color32::from_rgb(175, 42, 52));
+        if ui
+            .add_enabled(active_print, stop_btn)
+            .on_hover_text("Immediately cancel/stop the active print job (never arm-gated)")
+            .clicked()
+        {
+            self.send_cmd(UiCommand::Stop);
+        }
+
+        let paused = state_str == "PAUSED";
+        let (label, color, enabled, command) = if paused {
+            ("Resume", EMERALD, armed, UiCommand::Resume)
+        } else {
+            ("Pause", AMBER, active_print, UiCommand::Pause)
+        };
+        let button = egui::Button::new(RichText::new(label).color(color)).min_size(vec2(80.0, 0.0));
+        let response = ui.add_enabled(enabled, button);
+        if response.clicked() {
+            self.send_cmd(command);
+        }
+        if paused {
+            response.on_disabled_hover_text("Resume paused print (requires Arm Print)");
+        }
+
+        if !active_print {
+            let bed_clear = self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.safety.bed_clear_confirmed_at_ms.is_some());
+            let bed_btn = egui::Button::new(
+                RichText::new(if bed_clear {
+                    "Bed Clear ✓"
+                } else {
+                    "Confirm Bed Clear"
+                })
+                .color(if bed_clear { EMERALD } else { INK_PRIMARY }),
+            );
+            if ui
+                .add(bed_btn)
+                .on_hover_text("Confirm build plate is clear before starting a print")
+                .clicked()
+            {
+                self.send_cmd(UiCommand::SetSafety(SafetyUpdateRequest {
+                    armed: None,
+                    bed_clear: Some(!bed_clear),
+                }));
+            }
+        }
+
+        let arm_btn = egui::Button::new(
+            RichText::new(if armed { "Print Armed" } else { "Disarmed" })
+                .strong()
+                .color(if armed {
+                    Color32::from_rgb(20, 26, 20)
+                } else {
+                    INK_SECONDARY
+                }),
+        )
+        .fill(if armed {
+            AMBER
+        } else {
+            Color32::from_rgb(28, 40, 52)
+        });
+        if ui
+            .add(arm_btn)
+            .on_hover_text("Toggle print-start/resume safety arming on pmttmd")
+            .clicked()
+        {
+            self.send_cmd(UiCommand::SetSafety(SafetyUpdateRequest {
+                armed: Some(!armed),
+                bed_clear: None,
+            }));
+        }
+    }
+
     fn render_live_workbench(&mut self, ui: &mut Ui) {
         let total_w = ui.available_width();
-        let right_w = (total_w * 0.34).clamp(280.0, 420.0);
-        let left_w = (total_w - right_w - 12.0).max(320.0);
+        let right_w = (total_w * 0.34).clamp(MIN_FILES_WIDTH, 420.0);
+        let left_w = (total_w - right_w - ui.spacing().item_spacing.x).max(MIN_CAMERA_WIDTH);
 
         ui.horizontal_top(|ui| {
             // Left column: Camera feed + Active job + Temp chart
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                self.render_camera_card(ui);
-                ui.add_space(10.0);
-                self.render_job_and_temps_card(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("pmttm_live_details")
+                    .show(ui, |ui| {
+                        self.render_camera_card(ui);
+                        self.render_job_and_temps_card(ui);
+                    });
             });
-
-            ui.add_space(12.0);
 
             // Right column: USB files, upload & start
             ui.vertical(|ui| {
@@ -493,46 +506,37 @@ impl PmttmApp {
                             .color(INK_MUTED),
                     );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("Ask Chat: inspect")
-                        .on_hover_text("Insert a camera inspection prompt into Operator Chat")
-                        .clicked()
-                    {
-                        self.chat.queue_prompt(
-                            "Inspect the current Buddy3D camera view with look and check get_status — tell me if the build plate is clear or how the active print looks."
-                                .into(),
-                        );
-                    }
-                    if ui.small_button("Save JPG").clicked() {
-                        let dst = default_data_dir().join("latest-snapshot.jpg");
-                        self.send_cmd(UiCommand::SaveSnapshot(dst));
-                    }
-                    let toggle = if self.camera_live {
-                        "Live: ON"
-                    } else {
-                        "Live: OFF"
-                    };
-                    if ui.selectable_label(self.camera_live, toggle).clicked() {
-                        self.camera_live = !self.camera_live;
-                        self.send_cmd(UiCommand::SetCameraLive(self.camera_live));
-                    }
-                });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().button_padding = vec2(7.0, 4.0);
+                let toggle = if self.camera_live { "Live: ON" } else { "Live: OFF" };
+                if ui.selectable_label(self.camera_live, toggle).clicked() {
+                    self.camera_live = !self.camera_live;
+                    self.send_cmd(UiCommand::SetCameraLive(self.camera_live));
+                }
+                if ui.button("Save JPG").clicked() {
+                    let dst = default_data_dir().join("latest-snapshot.jpg");
+                    self.send_cmd(UiCommand::SaveSnapshot(dst));
+                }
+                if ui
+                    .button("Ask Chat: inspect")
+                    .on_hover_text("Insert a camera inspection prompt into Operator Chat")
+                    .clicked()
+                {
+                    self.chat.queue_prompt(
+                        "Inspect the current Buddy3D camera view with look and check get_status — tell me if the build plate is clear or how the active print looks."
+                            .into(),
+                    );
+                }
             });
 
             ui.add_space(6.0);
             let avail_w = ui.available_width();
-            let view_h = (avail_w * 9.0 / 16.0).clamp(220.0, 440.0);
+            let view_h = (avail_w * 9.0 / 16.0).min(440.0);
             let desired = vec2(avail_w, view_h);
 
             if let Some(tex) = &self.live_texture {
-                let tex_sz = tex.size_vec2();
-                let scale = (desired.x / tex_sz.x).min(desired.y / tex_sz.y);
-                let draw_sz = tex_sz * scale;
-                ui.centered_and_justified(|ui| {
-                    ui.set_min_size(desired);
-                    ui.image((tex.id(), draw_sz));
-                });
+                ui.add_sized(desired, egui::Image::new(tex).shrink_to_fit());
             } else {
                 let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
                 let painter = ui.painter_at(rect);
@@ -579,24 +583,20 @@ impl PmttmApp {
                         .as_deref()
                         .or(job.file_name.as_deref())
                         .unwrap_or("Active print");
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).strong().color(INK_PRIMARY));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let rem = job.time_remaining_s.unwrap_or(0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:.1}% · {}m {:02}s left",
-                                    job.progress,
-                                    rem / 60,
-                                    rem % 60
-                                ))
-                                .font(FontId::monospace(11.5))
-                                .color(EMERALD),
-                            );
-                        });
-                    });
+                    ui.add(
+                        egui::Label::new(RichText::new(name).strong().color(INK_PRIMARY)).wrap(),
+                    );
+                    let rem = job.time_remaining_s.unwrap_or(0);
+                    let progress = RichText::new(format!(
+                        "{:.1}% · {}m {:02}s left",
+                        job.progress,
+                        rem / 60,
+                        rem % 60
+                    ))
+                    .font(FontId::monospace(11.5))
+                    .color(EMERALD);
                     let frac = (job.progress as f32 / 100.0).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width()));
+                    ui.add(egui::ProgressBar::new(frac).text(progress));
                     ui.add_space(6.0);
                 } else {
                     ui.label(
@@ -616,7 +616,7 @@ impl PmttmApp {
 
             // Rolling temperature plot
             let plot_size = vec2(ui.available_width(), 96.0);
-            let (rect, _) = ui.allocate_exact_size(plot_size, Sense::hover());
+            let (mut rect, _) = ui.allocate_exact_size(plot_size, Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, CornerRadius::same(4), BG_INSET);
             painter.rect_stroke(
@@ -626,6 +626,14 @@ impl PmttmApp {
                 StrokeKind::Inside,
             );
 
+            let legend = painter.text(
+                rect.left_top() + vec2(6.0, 6.0),
+                Align2::LEFT_TOP,
+                "Nozzle (orange) · Bed (teal) · 0–260 °C",
+                FontId::monospace(10.0),
+                INK_SECONDARY,
+            );
+            rect.set_top(legend.bottom() + 4.0);
             let max_temp = 260.0_f64;
             for grid_t in [50.0, 100.0, 150.0, 200.0] {
                 let y = rect.bottom() - ((grid_t / max_temp) as f32) * rect.height();
@@ -664,13 +672,6 @@ impl PmttmApp {
                     INK_MUTED,
                 );
             }
-            painter.text(
-                pos2(rect.left() + 6.0, rect.top() + 6.0),
-                Align2::LEFT_TOP,
-                "Nozzle (orange) · Bed (teal) · 0–260 °C",
-                FontId::monospace(10.0),
-                INK_MUTED,
-            );
         });
     }
 
@@ -1158,11 +1159,16 @@ impl PmttmApp {
 
         if self.chat.open {
             let daemon_url = self.daemon_url.clone();
+            // Leave room for both workbench columns as the window narrows.
+            let workbench_width = MIN_CAMERA_WIDTH
+                + MIN_FILES_WIDTH
+                + ui.spacing().item_spacing.x
+                + 2.0 * f32::from(WORKBENCH_MARGIN);
             egui::Panel::left("pmttm_chat_dock")
                 .resizable(true)
                 .default_size(400.0)
                 .min_size(280.0)
-                .max_size(640.0)
+                .max_size((ui.available_width() - workbench_width).clamp(280.0, 640.0))
                 .frame(
                     egui::Frame::NONE
                         .fill(BG_PANEL)
@@ -1178,7 +1184,7 @@ impl PmttmApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(WORKBENCH_MARGIN)),
             )
             .show_inside(ui, |ui| match self.tab {
                 WorkbenchTab::Live => self.render_live_workbench(ui),
