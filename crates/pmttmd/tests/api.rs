@@ -325,3 +325,57 @@ async fn pre_print_probing_oscillations_and_final_park_do_not_spam_frames_or_pol
     assert_eq!(run.outcome, RunOutcome::Finished);
     assert_eq!(run.max_z, Some(0.6));
 }
+
+#[tokio::test]
+async fn udp_metrics_populates_filament_sensors_and_xy_position() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(10.0));
+    let camera = CameraHub::new(CameraSource::Disabled, Duration::from_secs(30));
+    let recorder = RunRecorder::new(tmp.path()).expect("recorder");
+    let metrics = pmttmd::metrics::MetricsHub::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind udp");
+    let udp_addr = metrics.local_addr().expect("udp local addr");
+    let state = AppState::with_metrics(backend, camera, recorder, metrics);
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.expect("serve");
+    });
+
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("sender");
+    let payload = concat!(
+        "<14>1 - prusa buddy - - [metrics@64164 v=\"5\" msg=\"1\" tm=\"100\"] \n",
+        "fsensor,n=0 v=\"HAS_FILAMENT\" 100\n",
+        "side_fsensor,n=0 v=\"HA\" 100\n",
+        "ipos_x v=125.4 100\n",
+        "ipos_y v=88.2 100\n",
+        "loadcell v=-14.5 100\n",
+    );
+    sender.send_to(payload.as_bytes(), udp_addr).await.unwrap();
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    let mut status = client.status().await.expect("status");
+    for _ in 0..20 {
+        if status.metrics.as_ref().is_some_and(|m| m.packet_count > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        status = client.status().await.expect("status");
+    }
+
+    let m = status.metrics.expect("metrics present");
+    assert!(m.configured);
+    assert_eq!(m.packet_count, 1);
+    assert_eq!(m.filament_loaded, Some(true));
+    assert_eq!(m.side_filament_loaded, Some(true));
+    assert_eq!(m.loadcell, Some(-14.5));
+    assert_eq!(m.pos_x, Some(125.4));
+    assert_eq!(m.pos_y, Some(88.2));
+    assert_eq!(status.printer.axis_x, Some(125.4));
+    assert_eq!(status.printer.axis_y, Some(88.2));
+}

@@ -8,6 +8,7 @@ use clap::Parser;
 use pmttm_core::{DEFAULT_BIND, DEFAULT_PRINTER_URL, default_api_key_file, default_data_dir};
 use pmttmd::backend::{MockPrinterBackend, PrinterBackend, PrusaLinkBackend};
 use pmttmd::camera::{CameraHub, CameraSource};
+use pmttmd::metrics::MetricsHub;
 use pmttmd::recorder::RunRecorder;
 use pmttmd::server::{AppState, router};
 use tokio::net::TcpListener;
@@ -54,6 +55,10 @@ struct Args {
     /// Printer poll interval in milliseconds.
     #[arg(long, env = "PMTTM_POLL_MS", default_value_t = 2000)]
     poll_ms: u64,
+
+    /// Optional UDP bind address for Prusa-Firmware-Buddy InfluxDB metrics (e.g. 0.0.0.0:8514).
+    #[arg(long, env = "PMTTM_METRICS_BIND")]
+    metrics_bind: Option<SocketAddr>,
 
     /// Run against an in-memory simulated printer & mock camera (no hardware required).
     #[arg(long)]
@@ -122,7 +127,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let camera = CameraHub::new(camera_source, Duration::from_secs(args.camera_idle_secs));
-    let state = AppState::new(backend, camera, recorder);
+    let metrics = match args.metrics_bind {
+        Some(addr) => MetricsHub::bind(addr).await?,
+        None => MetricsHub::disabled(),
+    };
+    let state = AppState::with_metrics(backend, camera, recorder, metrics);
 
     // Perform an initial poll before accepting traffic, then run background poller.
     let _ = state.refresh_poll().await;

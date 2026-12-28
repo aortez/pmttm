@@ -22,6 +22,7 @@ use tracing::warn;
 
 use crate::backend::{BackendError, PrinterBackend, PrinterPoll};
 use crate::camera::{CameraHub, now_ms};
+use crate::metrics::MetricsHub;
 use crate::recorder::RunRecorder;
 
 const BED_CLEAR_TTL_MS: i64 = 15 * 60 * 1000;
@@ -30,6 +31,7 @@ const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 pub struct AppState {
     pub backend: Arc<dyn PrinterBackend>,
     pub camera: Arc<CameraHub>,
+    pub metrics: Arc<MetricsHub>,
     pub recorder: Arc<RunRecorder>,
     pub safety: RwLock<SafetyState>,
     pub latest: RwLock<CachedPoll>,
@@ -49,9 +51,19 @@ impl AppState {
         camera: Arc<CameraHub>,
         recorder: Arc<RunRecorder>,
     ) -> Arc<Self> {
+        Self::with_metrics(backend, camera, recorder, MetricsHub::disabled())
+    }
+
+    pub fn with_metrics(
+        backend: Arc<dyn PrinterBackend>,
+        camera: Arc<CameraHub>,
+        recorder: Arc<RunRecorder>,
+        metrics: Arc<MetricsHub>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             camera,
+            metrics,
             recorder,
             safety: RwLock::new(SafetyState::default()),
             latest: RwLock::new(CachedPoll::default()),
@@ -155,7 +167,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
     let camera = state.camera.status().await;
     let recording = state.recorder.active_summary().await;
     let safety = state.safety.read().await.clone();
-    let (printer, job, storage) = match latest.poll {
+    let (mut printer, job, storage) = match latest.poll {
         Some(p) => (p.printer, p.job, p.storage),
         None => (
             PrinterStatus {
@@ -166,6 +178,13 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
             StorageInfo::default(),
         ),
     };
+    let (mx, my) = state.metrics.fresh_xy(now_ms());
+    if let Some(x) = mx {
+        printer.axis_x = Some(x);
+    }
+    if let Some(y) = my {
+        printer.axis_y = Some(y);
+    }
     Json(StatusResponse {
         timestamp_ms: latest.timestamp_ms,
         backend: state.backend.kind().into(),
@@ -177,6 +196,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         camera,
         recording,
         safety,
+        metrics: state.metrics.snapshot(),
     })
 }
 

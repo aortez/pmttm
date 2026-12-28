@@ -44,6 +44,7 @@ fn sample_status() -> StatusResponse {
         },
         recording: None,
         safety: SafetyState::default(),
+        metrics: None,
     }
 }
 
