@@ -6,6 +6,8 @@ Local Rust companion stack for the Original Prusa CORE One+:
 - **`pmttm`** — CLI for status, snapshots, zero-heat bed inspection, uploads, safety arming, run notes, and offline print reviews.
 - **`pmttm-desktop`** — native `eframe` desktop workbench with live camera, temperature plot, USB files, recorded runs, and optional docked [Playtime](https://github.com/aortez/playtime) Operator Chat.
 
+![pmttm-desktop live workbench](docs/workbench.png)
+
 ## Quick start
 
 Requires Rust `1.94+` (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and `ffmpeg` on `PATH` for RTSP camera capture and timelapse stitching.
