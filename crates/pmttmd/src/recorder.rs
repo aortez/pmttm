@@ -22,6 +22,8 @@ const TELEMETRY_INTERVAL_MS: i64 = 5_000;
 const HEARTBEAT_FRAME_INTERVAL_MS: i64 = 60_000;
 const MIN_LAYER_FRAME_GAP_MS: i64 = 2_000;
 const MIN_Z_STEP_MM: f64 = 0.05;
+/// Ignore sudden large Z jumps (e.g. end-of-print bed parking to Z=168 mm).
+const MAX_SINGLE_LAYER_JUMP_MM: f64 = 20.0;
 
 struct ActiveRun {
     meta: RunMetadata,
@@ -29,7 +31,9 @@ struct ActiveRun {
     last_telemetry_ms: i64,
     last_state: String,
     last_frame_ms: i64,
-    last_frame_z: Option<f64>,
+    layer_tracking_active: bool,
+    max_layer_z: Option<f64>,
+    last_captured_layer_z: Option<f64>,
     last_meta_flush_ms: i64,
 }
 
@@ -86,11 +90,14 @@ impl RunRecorder {
     pub async fn on_poll(self: &Arc<Self>, poll: &PrinterPoll, camera: &Arc<CameraHub>) {
         let state = poll.printer.normalized_state();
         let is_active = poll.printer.is_active_print();
+        // Standalone ATTENTION/PAUSED without a job (e.g. heating the nozzle for
+        // cleaning) must not open a bogus print run; keep already-open runs active.
+        let can_start_run = state == "PRINTING" || (is_active && poll.job.is_some());
         let incoming_job_id = poll.job.as_ref().map(|j| j.id);
         let now = now_ms();
 
         let mut to_finalize: Option<(RunMetadata, PathBuf)> = None;
-        let mut need_frame_capture: Option<(PathBuf, u64)> = None;
+        let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
 
         {
             let mut guard = self.active.lock().await;
@@ -117,12 +124,13 @@ impl RunRecorder {
             }
 
             if is_active {
-                if guard.is_none() {
+                if guard.is_none() && can_start_run {
                     match create_run(&self.runs_dir, now, poll) {
                         Ok(new_run) => {
                             info!(run_id = %new_run.meta.id, file = %new_run.meta.display_name, "started recording print run");
                             camera.set_recording_active(true);
-                            need_frame_capture = Some((new_run.dir.clone(), 1));
+                            need_frame_capture =
+                                Some((new_run.dir.clone(), 1, new_run.max_layer_z));
                             *guard = Some(new_run);
                         }
                         Err(err) => {
@@ -150,16 +158,40 @@ impl RunRecorder {
                         }
                     }
 
-                    if let Some(z) = poll.printer.axis_z {
-                        run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                    // Skip Z-based layer tracking during pre-print warmup, homing, and
+                    // mesh bed leveling (progress == 0%), where Z swings between parked
+                    // height, nozzle-wipe clearances, and negative probe offsets.
+                    let in_printing_layers = poll.job.as_ref().is_none_or(|j| j.progress > 0.0);
+                    if !run.layer_tracking_active && in_printing_layers {
+                        run.layer_tracking_active = true;
+                        if let Some(z) = poll.printer.axis_z.filter(|z| *z >= 0.0) {
+                            run.max_layer_z = Some(z);
+                            run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                        }
+                    }
+
+                    let mut z_advanced = false;
+                    if run.layer_tracking_active
+                        && let Some(z) = poll.printer.axis_z.filter(|z| *z >= 0.0)
+                    {
+                        match run.max_layer_z {
+                            Some(prev_max) => {
+                                let delta = z - prev_max;
+                                if (MIN_Z_STEP_MM..=MAX_SINGLE_LAYER_JUMP_MM).contains(&delta) {
+                                    z_advanced = true;
+                                    run.max_layer_z = Some(z);
+                                    run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                                }
+                            }
+                            None => {
+                                run.max_layer_z = Some(z);
+                                run.meta.max_z = Some(z);
+                                z_advanced = z > 0.0;
+                            }
+                        }
                     }
 
                     let state_changed = run.last_state != state;
-                    let z_advanced = match (poll.printer.axis_z, run.last_frame_z) {
-                        (Some(z), Some(prev)) => z >= prev + MIN_Z_STEP_MM,
-                        (Some(z), None) => z > 0.0,
-                        _ => false,
-                    };
 
                     if state_changed
                         || z_advanced
@@ -173,13 +205,18 @@ impl RunRecorder {
                     }
 
                     if need_frame_capture.is_none() {
+                        let layer_frame_due = match (run.max_layer_z, run.last_captured_layer_z) {
+                            (Some(max_z), Some(captured_z)) => max_z >= captured_z + MIN_Z_STEP_MM,
+                            (Some(max_z), None) => run.layer_tracking_active && max_z > 0.0,
+                            _ => false,
+                        };
                         let layer_trigger =
-                            z_advanced && (now - run.last_frame_ms >= MIN_LAYER_FRAME_GAP_MS);
+                            layer_frame_due && (now - run.last_frame_ms >= MIN_LAYER_FRAME_GAP_MS);
                         let heartbeat_trigger =
                             now - run.last_frame_ms >= HEARTBEAT_FRAME_INTERVAL_MS;
                         if layer_trigger || heartbeat_trigger {
                             let next_idx = run.meta.frame_count + 1;
-                            need_frame_capture = Some((run.dir.clone(), next_idx));
+                            need_frame_capture = Some((run.dir.clone(), next_idx, run.max_layer_z));
                         }
                     }
 
@@ -188,13 +225,15 @@ impl RunRecorder {
                         run.last_meta_flush_ms = now;
                     }
                 }
-            } else {
+            }
+
+            if guard.is_none() {
                 camera.set_recording_active(false);
             }
         }
 
         // Capture frame outside the mutex so camera I/O never blocks HTTP handlers.
-        if let Some((dir, idx)) = need_frame_capture
+        if let Some((dir, idx, frame_layer_z)) = need_frame_capture
             && let Ok(frame) = camera.snapshot(Duration::from_secs(4)).await
             && save_frame(&dir, idx, &frame).is_ok()
         {
@@ -204,7 +243,9 @@ impl RunRecorder {
             {
                 run.meta.frame_count = idx;
                 run.last_frame_ms = now;
-                run.last_frame_z = poll.printer.axis_z;
+                if let Some(z) = frame_layer_z {
+                    run.last_captured_layer_z = Some(z);
+                }
                 let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
                 run.last_meta_flush_ms = now;
             }
@@ -446,6 +487,13 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
     }
     fs::create_dir_all(dir.join("frames"))?;
 
+    let layer_tracking_active = poll.job.as_ref().is_none_or(|j| j.progress > 0.0);
+    let initial_layer_z = if layer_tracking_active {
+        poll.printer.axis_z.filter(|z| *z >= 0.0)
+    } else {
+        None
+    };
+
     let meta = RunMetadata {
         id,
         job_id: poll.job.as_ref().map(|j| j.id),
@@ -457,7 +505,7 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         duration_s: None,
         outcome: RunOutcome::InProgress,
         final_progress: poll.job.as_ref().map_or(0.0, |j| j.progress),
-        max_z: poll.printer.axis_z,
+        max_z: initial_layer_z,
         frame_count: 0,
         sample_count: 0,
         timelapse_ready: false,
@@ -472,7 +520,9 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         last_telemetry_ms: 0,
         last_state: String::new(),
         last_frame_ms: 0,
-        last_frame_z: None,
+        layer_tracking_active,
+        max_layer_z: initial_layer_z,
+        last_captured_layer_z: None,
         last_meta_flush_ms: now,
     };
     if append_telemetry(&run.dir, &telemetry_point(now, poll)).is_ok() {

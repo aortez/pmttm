@@ -244,3 +244,84 @@ async fn camera_free_print_still_gets_a_review() {
     assert_eq!(run.frame_count, 0);
     assert!(!run.timelapse_ready);
 }
+
+#[tokio::test]
+async fn attention_without_job_does_not_create_spurious_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = RunRecorder::new(tmp.path()).unwrap();
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+
+    for state in ["ATTENTION", "PAUSED", "BUSY", "IDLE"] {
+        let mut poll = pmttmd::backend::PrinterPoll {
+            printer: pmttm_core::PrinterStatus::default(),
+            job: None,
+            storage: pmttm_core::StorageInfo::default(),
+        };
+        poll.printer.state = state.into();
+        poll.printer.target_nozzle = Some(215.0);
+        poll.printer.axis_z = Some(168.1);
+        recorder.on_poll(&poll, &camera).await;
+    }
+
+    assert!(recorder.active_summary().await.is_none());
+    assert!(recorder.list_runs().is_empty());
+}
+
+#[tokio::test]
+async fn pre_print_probing_oscillations_and_final_park_do_not_spam_frames_or_pollute_max_z() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = RunRecorder::new(tmp.path()).unwrap();
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+
+    let make_poll = |state: &str, progress: f64, axis_z: f64| pmttmd::backend::PrinterPoll {
+        printer: pmttm_core::PrinterStatus {
+            state: state.into(),
+            axis_z: Some(axis_z),
+            ..Default::default()
+        },
+        job: Some(pmttm_core::ActiveJob {
+            id: 42,
+            state: state.into(),
+            progress,
+            time_remaining_s: Some(1200),
+            time_printing_s: Some(60),
+            file_name: Some("bracket.bgcode".into()),
+            display_name: Some("bracket.bgcode".into()),
+            file_path: Some("/usb/bracket.bgcode".into()),
+            size_bytes: Some(1024),
+        }),
+        storage: pmttm_core::StorageInfo::default(),
+    };
+
+    // Real CORE One+ warmup/homing/probing Z swings at progress=0%.
+    for z in [168.1, 2.0, 40.0, 2.0, -1.2, -1.0, 9.1, 5.0, 0.6, 0.2] {
+        recorder
+            .on_poll(&make_poll("PRINTING", 0.0, z), &camera)
+            .await;
+    }
+    let active = recorder.active_summary().await.expect("active run");
+    let run_id = active.run_id.clone();
+    assert_eq!(active.frame_count, 1, "only initial frame during probing");
+
+    // Printing layers advance monotonically; brief Z-hop down and back up doesn't pollute max_z;
+    // final bed park to Z=168.1 is ignored as a layer jump.
+    for (progress, z) in [
+        (1.0, 0.2),
+        (5.0, 0.4),
+        (6.0, 0.2),
+        (7.0, 0.4),
+        (10.0, 0.6),
+        (100.0, 168.1),
+    ] {
+        recorder
+            .on_poll(&make_poll("PRINTING", progress, z), &camera)
+            .await;
+    }
+    recorder
+        .on_poll(&make_poll("FINISHED", 100.0, 168.1), &camera)
+        .await;
+
+    let run = recorder.get_run(&run_id).unwrap().run;
+    assert_eq!(run.outcome, RunOutcome::Finished);
+    assert_eq!(run.max_z, Some(0.6));
+}
