@@ -24,6 +24,10 @@ const MIN_LAYER_FRAME_GAP_MS: i64 = 2_000;
 const MIN_Z_STEP_MM: f64 = 0.05;
 /// Ignore sudden large Z jumps (e.g. end-of-print bed parking to Z=168 mm).
 const MAX_SINGLE_LAYER_JUMP_MM: f64 = 20.0;
+/// Z heights at or below this threshold indicate the nozzle is down on early print layers.
+const FIRST_LAYER_CEILING_MM: f64 = 1.0;
+/// Drop size that indicates an initial seed caught preheat/purge clearance instead of layer 1.
+const PURGE_RESEED_DROP_MM: f64 = 1.0;
 
 struct ActiveRun {
     meta: RunMetadata,
@@ -32,6 +36,8 @@ struct ActiveRun {
     last_state: String,
     last_frame_ms: i64,
     layer_tracking_active: bool,
+    layer_advances: u64,
+    prev_poll_z: Option<f64>,
     max_layer_z: Option<f64>,
     last_captured_layer_z: Option<f64>,
     last_meta_flush_ms: i64,
@@ -235,29 +241,53 @@ impl RunRecorder {
                         }
                     }
 
-                    // Skip Z-based layer tracking during pre-print warmup, homing, and
-                    // mesh bed leveling (progress == 0%), where Z swings between parked
-                    // height, nozzle-wipe clearances, and negative probe offsets.
+                    // Skip Z-based layer tracking during pre-print warmup, homing, mesh
+                    // bed leveling (progress == 0%), purge descent (e.g. Z=15 -> 7 -> 0.2
+                    // right as progress ticks to 1%), and end-of-print cooldown lift/park.
                     let in_printing_layers = poll.job.as_ref().is_none_or(|j| j.progress > 0.0);
-                    if !run.layer_tracking_active && in_printing_layers {
-                        run.layer_tracking_active = true;
-                        if let Some(z) = poll.printer.axis_z.filter(|z| *z >= 0.0) {
-                            run.max_layer_z = Some(z);
-                            run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                    let cooling_finish = poll.job.as_ref().is_some_and(|j| j.progress >= 99.0)
+                        && poll.printer.target_nozzle.is_some_and(|t| t <= 0.0);
+                    let current_z = poll.printer.axis_z.filter(|z| *z >= 0.0);
+
+                    if !run.layer_tracking_active && in_printing_layers && !cooling_finish {
+                        let descending_from_clearance = current_z.is_some_and(|z| {
+                            z > FIRST_LAYER_CEILING_MM
+                                && run.prev_poll_z.is_some_and(|prev| z < prev - MIN_Z_STEP_MM)
+                        });
+                        if !descending_from_clearance {
+                            run.layer_tracking_active = true;
+                            if let Some(z) = current_z {
+                                run.max_layer_z = Some(z);
+                                run.meta.max_z = Some(z);
+                            }
                         }
                     }
 
                     let mut z_advanced = false;
                     if run.layer_tracking_active
-                        && let Some(z) = poll.printer.axis_z.filter(|z| *z >= 0.0)
+                        && !cooling_finish
+                        && let Some(z) = current_z
                     {
                         match run.max_layer_z {
                             Some(prev_max) => {
-                                let delta = z - prev_max;
-                                if (MIN_Z_STEP_MM..=MAX_SINGLE_LAYER_JUMP_MM).contains(&delta) {
-                                    z_advanced = true;
+                                if run.layer_advances == 0
+                                    && z <= FIRST_LAYER_CEILING_MM
+                                    && z < prev_max - PURGE_RESEED_DROP_MM
+                                {
+                                    // Initial seed caught a paused preheat/purge height
+                                    // before descending to layer 1; re-seed at layer 1.
                                     run.max_layer_z = Some(z);
-                                    run.meta.max_z = Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                                    run.meta.max_z = Some(z);
+                                    run.last_captured_layer_z = None;
+                                } else {
+                                    let delta = z - prev_max;
+                                    if (MIN_Z_STEP_MM..=MAX_SINGLE_LAYER_JUMP_MM).contains(&delta) {
+                                        z_advanced = true;
+                                        run.layer_advances += 1;
+                                        run.max_layer_z = Some(z);
+                                        run.meta.max_z =
+                                            Some(run.meta.max_z.map_or(z, |m| m.max(z)));
+                                    }
                                 }
                             }
                             None => {
@@ -266,6 +296,9 @@ impl RunRecorder {
                                 z_advanced = z > 0.0;
                             }
                         }
+                    }
+                    if let Some(z) = poll.printer.axis_z {
+                        run.prev_poll_z = Some(z);
                     }
 
                     let state_changed = run.last_state != state;
@@ -598,6 +631,8 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         last_state: String::new(),
         last_frame_ms: 0,
         layer_tracking_active,
+        layer_advances: 0,
+        prev_poll_z: poll.printer.axis_z,
         max_layer_z: initial_layer_z,
         last_captured_layer_z: None,
         last_meta_flush_ms: now,
