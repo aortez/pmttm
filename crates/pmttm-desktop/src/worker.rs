@@ -1,9 +1,16 @@
 //! Background Tokio worker talking to `pmttmd` over HTTP so the egui UI thread
 //! never blocks on network calls or JPEG/PNG decoding.
+//!
+//! Periodic updates (`LiveFrame`, `Status`, `Runs`) are delivered through
+//! single-slot latest-value mailboxes rather than an unbounded channel, and
+//! live camera polling pauses automatically whenever the UI stops painting
+//! (e.g. minimized, occluded, or on another workspace).
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +20,13 @@ use pmttm_core::{
     AddNoteRequest, FileListResponse, PmttmClient, RunDetailResponse, RunMetadata,
     SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryPoint,
 };
+
+/// Pause live camera polling when the UI hasn't painted for this long.
+const UI_IDLE_CAMERA_PAUSE_MS: i64 = 3_000;
+/// Pause periodic status/runs polling when the UI hasn't painted for this long.
+const UI_IDLE_POLL_PAUSE_MS: i64 = 15_000;
+/// Bounded queue capacity for discrete request/response events.
+const DISCRETE_EVENT_QUEUE_CAP: usize = 64;
 
 #[derive(Debug)]
 pub enum UiCommand {
@@ -73,15 +87,101 @@ pub enum WorkerEvent {
     Action(Result<String, String>),
 }
 
+/// Latest-value mailboxes and activity flags shared between the UI thread and
+/// the background Tokio worker. Overwriting a slot immediately drops any
+/// unconsumed older value so memory stays strictly O(1).
+struct SharedSlots {
+    latest_live_frame: Mutex<Option<Result<DecodedImage, String>>>,
+    latest_status: Mutex<Option<Result<Box<StatusResponse>, String>>>,
+    latest_runs: Mutex<Option<Result<Vec<RunMetadata>, String>>>,
+    last_ui_paint_ms: AtomicI64,
+    camera_visible: AtomicBool,
+    shutdown: AtomicBool,
+}
+
+impl SharedSlots {
+    fn new(now: i64) -> Self {
+        Self {
+            latest_live_frame: Mutex::new(None),
+            latest_status: Mutex::new(None),
+            latest_runs: Mutex::new(None),
+            last_ui_paint_ms: AtomicI64::new(now),
+            camera_visible: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn set_live_frame(&self, frame: Result<DecodedImage, String>) {
+        if let Ok(mut slot) = self.latest_live_frame.lock() {
+            *slot = Some(frame);
+        }
+    }
+
+    fn take_live_frame(&self) -> Option<Result<DecodedImage, String>> {
+        self.latest_live_frame.lock().ok()?.take()
+    }
+
+    fn set_status(&self, status: Result<Box<StatusResponse>, String>) {
+        if let Ok(mut slot) = self.latest_status.lock() {
+            *slot = Some(status);
+        }
+    }
+
+    fn take_status(&self) -> Option<Result<Box<StatusResponse>, String>> {
+        self.latest_status.lock().ok()?.take()
+    }
+
+    fn set_runs(&self, runs: Result<Vec<RunMetadata>, String>) {
+        if let Ok(mut slot) = self.latest_runs.lock() {
+            *slot = Some(runs);
+        }
+    }
+
+    fn take_runs(&self) -> Option<Result<Vec<RunMetadata>, String>> {
+        self.latest_runs.lock().ok()?.take()
+    }
+
+    /// Stamp UI paint activity and return `true` if the UI was previously idle
+    /// long enough that background polling paused.
+    fn mark_ui_active(&self, now: i64, camera_visible: bool) -> bool {
+        self.camera_visible.store(camera_visible, Ordering::Relaxed);
+        let prev = self.last_ui_paint_ms.swap(now, Ordering::Relaxed);
+        now.saturating_sub(prev) > UI_IDLE_CAMERA_PAUSE_MS
+    }
+
+    fn is_ui_active_within(&self, now: i64, window_ms: i64) -> bool {
+        let last = self.last_ui_paint_ms.load(Ordering::Relaxed);
+        now.saturating_sub(last) <= window_ms
+    }
+
+    fn should_poll_camera(&self, now: i64) -> bool {
+        self.camera_visible.load(Ordering::Relaxed)
+            && self.is_ui_active_within(now, UI_IDLE_CAMERA_PAUSE_MS)
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+}
+
 pub struct DaemonWorker {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
     ev_rx: Receiver<WorkerEvent>,
+    slots: Arc<SharedSlots>,
+}
+
+impl Drop for DaemonWorker {
+    fn drop(&mut self) {
+        self.slots.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 impl DaemonWorker {
     pub fn spawn(base_url: String, camera_live_default: bool, ctx: Context) -> Self {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
-        let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<WorkerEvent>(DISCRETE_EVENT_QUEUE_CAP);
+        let slots = Arc::new(SharedSlots::new(now_ms()));
+        let worker_slots = Arc::clone(&slots);
 
         thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -92,7 +192,11 @@ impl DaemonWorker {
 
             rt.block_on(async move {
                 let Ok(client) = PmttmClient::new(base_url.clone()) else {
-                    send(&ev_tx, &ctx, WorkerEvent::Action(Err("invalid pmttmd URL".into())));
+                    send_discrete(
+                        &ev_tx,
+                        &ctx,
+                        WorkerEvent::Action(Err("invalid pmttmd URL".into())),
+                    );
                     return;
                 };
                 let raw_http = reqwest::Client::builder()
@@ -103,39 +207,46 @@ impl DaemonWorker {
 
                 let mut camera_live = camera_live_default;
                 let mut status_tick = tokio::time::interval(Duration::from_millis(1500));
+                status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut runs_tick = tokio::time::interval(Duration::from_secs(10));
+                runs_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut cam_tick = tokio::time::interval(Duration::from_millis(450));
+                cam_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 // Initial files fetch right away.
                 let files_res = client.list_files(None).await.map_err(|e| e.to_string());
-                send(&ev_tx, &ctx, WorkerEvent::Files(files_res));
+                send_discrete(&ev_tx, &ctx, WorkerEvent::Files(files_res));
 
                 loop {
+                    if worker_slots.is_shutdown() {
+                        break;
+                    }
                     tokio::select! {
-                        Some(cmd) = cmd_rx.recv() => {
+                        cmd = cmd_rx.recv() => {
+                            let Some(cmd) = cmd else { break };
                             match cmd {
                                 UiCommand::RefreshAll => {
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                     let fl = client.list_files(None).await.map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Files(fl));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Files(fl));
                                     let rn = client.list_runs().await.map(|r| r.runs).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Runs(rn));
+                                    publish_runs(&worker_slots, &ctx, rn);
                                 }
                                 UiCommand::RefreshFiles => {
                                     let fl = client.list_files(None).await.map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Files(fl));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Files(fl));
                                 }
                                 UiCommand::RefreshRuns => {
                                     let rn = client.list_runs().await.map(|r| r.runs).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Runs(rn));
+                                    publish_runs(&worker_slots, &ctx, rn);
                                 }
                                 UiCommand::OpenReview(id) => {
                                     let tx = ev_tx.clone();
                                     let context = ctx.clone();
                                     tokio::task::spawn_blocking(move || {
                                         let result = open_review(&id).map_err(|e| e.to_string());
-                                        send(&tx, &context, WorkerEvent::Action(result));
+                                        send_discrete(&tx, &context, WorkerEvent::Action(result));
                                     });
                                 }
                                 UiCommand::LoadRun(run_id) => {
@@ -145,18 +256,22 @@ impl DaemonWorker {
                                         .await
                                         .map(|t| t.points)
                                         .unwrap_or_default();
-                                    send(&ev_tx, &ctx, WorkerEvent::RunDetail(detail.map(|d| Box::new((d, telem)))));
+                                    send_discrete(
+                                        &ev_tx,
+                                        &ctx,
+                                        WorkerEvent::RunDetail(detail.map(|d| Box::new((d, telem)))),
+                                    );
                                 }
                                 UiCommand::LoadRunFrame { run_id, frame_name } => {
                                     let key = format!("{run_id}/{frame_name}");
                                     let url = format!("{base}/api/v1/runs/{run_id}/frames/{frame_name}");
                                     let img = fetch_and_decode(&raw_http, &url).await;
-                                    send(&ev_tx, &ctx, WorkerEvent::RunFrame { key, image: img });
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::RunFrame { key, image: img });
                                 }
                                 UiCommand::FetchThumbnail(thumb_path) => {
                                     let url = format!("{base}/api/v1/files/thumbnail");
                                     let img = fetch_and_decode_query(&raw_http, &url, &[("path", thumb_path.as_str())]).await;
-                                    send(&ev_tx, &ctx, WorkerEvent::Thumbnail { path: thumb_path, image: img });
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Thumbnail { path: thumb_path, image: img });
                                 }
                                 UiCommand::SetSafety(req) => {
                                     let res = client
@@ -164,9 +279,9 @@ impl DaemonWorker {
                                         .await
                                         .map(|s| format!("Safety updated: armed={}, bed_clear={}", s.armed, s.bed_clear_confirmed_at_ms.is_some()))
                                         .map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                                 UiCommand::StartPrint { path, bed_clear } => {
                                     let res = client
@@ -174,27 +289,27 @@ impl DaemonWorker {
                                         .await
                                         .map(|a| a.message)
                                         .map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                                 UiCommand::Pause => {
                                     let res = client.pause_job().await.map(|a| a.message).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                                 UiCommand::Resume => {
                                     let res = client.resume_job().await.map(|a| a.message).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                                 UiCommand::Stop => {
                                     let res = client.stop_job().await.map(|a| a.message).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                                 UiCommand::UploadFile { local_path, remote_name } => {
                                     let res = match fs::read(&local_path) {
@@ -205,9 +320,9 @@ impl DaemonWorker {
                                             .map_err(|e| e.to_string()),
                                         Err(e) => Err(format!("Failed to read {}: {e}", local_path.display())),
                                     };
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let fl = client.list_files(None).await.map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Files(fl));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Files(fl));
                                 }
                                 UiCommand::AddNote { run_id, req } => {
                                     let res = client
@@ -215,12 +330,16 @@ impl DaemonWorker {
                                         .await
                                         .map(|m| format!("Saved note on {} (notes={})", m.id, m.notes.len()))
                                         .map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let detail = client.get_run(&run_id).await.map_err(|e| e.to_string());
                                     let telem = client.get_telemetry(&run_id).await.map(|t| t.points).unwrap_or_default();
-                                    send(&ev_tx, &ctx, WorkerEvent::RunDetail(detail.map(|d| Box::new((d, telem)))));
+                                    send_discrete(
+                                        &ev_tx,
+                                        &ctx,
+                                        WorkerEvent::RunDetail(detail.map(|d| Box::new((d, telem)))),
+                                    );
                                     let rn = client.list_runs().await.map(|r| r.runs).map_err(|e| e.to_string());
-                                    send(&ev_tx, &ctx, WorkerEvent::Runs(rn));
+                                    publish_runs(&worker_slots, &ctx, rn);
                                 }
                                 UiCommand::SaveSnapshot(dst) => {
                                     let res = match client.snapshot().await {
@@ -229,7 +348,7 @@ impl DaemonWorker {
                                             .map_err(|e| e.to_string()),
                                         Err(e) => Err(e.to_string()),
                                     };
-                                    send(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                 }
                                 UiCommand::SetCameraLive(live) => {
                                     camera_live = live;
@@ -237,31 +356,48 @@ impl DaemonWorker {
                             }
                         }
                         _ = status_tick.tick() => {
-                            let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
-                            send(&ev_tx, &ctx, WorkerEvent::Status(st));
+                            if worker_slots.is_ui_active_within(now_ms(), UI_IDLE_POLL_PAUSE_MS) {
+                                let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
+                                publish_status(&worker_slots, &ctx, st);
+                            }
                         }
                         _ = runs_tick.tick() => {
-                            let rn = client.list_runs().await.map(|r| r.runs).map_err(|e| e.to_string());
-                            send(&ev_tx, &ctx, WorkerEvent::Runs(rn));
+                            if worker_slots.is_ui_active_within(now_ms(), UI_IDLE_POLL_PAUSE_MS) {
+                                let rn = client.list_runs().await.map(|r| r.runs).map_err(|e| e.to_string());
+                                publish_runs(&worker_slots, &ctx, rn);
+                            }
                         }
                         _ = cam_tick.tick(), if camera_live => {
-                            let img = match client.snapshot().await {
-                                Ok(bytes) => decode_image(&bytes),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            send(&ev_tx, &ctx, WorkerEvent::LiveFrame(img));
+                            if worker_slots.should_poll_camera(now_ms()) {
+                                let img = match client.snapshot().await {
+                                    Ok(bytes) => decode_image(&bytes),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                publish_live_frame(&worker_slots, &ctx, img);
+                            }
                         }
-                        else => break,
                     }
                 }
             });
         });
 
-        Self { cmd_tx, ev_rx }
+        Self {
+            cmd_tx,
+            ev_rx,
+            slots,
+        }
     }
 
     pub fn send(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Record that the UI just painted and whether the live camera viewport is
+    /// currently visible. Triggers an immediate refresh when waking from idle.
+    pub fn mark_ui_active(&self, camera_visible: bool) {
+        if self.slots.mark_ui_active(now_ms(), camera_visible) {
+            self.send(UiCommand::RefreshAll);
+        }
     }
 
     pub fn poll(&self) -> Vec<WorkerEvent> {
@@ -269,8 +405,24 @@ impl DaemonWorker {
         while let Ok(ev) = self.ev_rx.try_recv() {
             out.push(ev);
         }
+        if let Some(status) = self.slots.take_status() {
+            out.push(WorkerEvent::Status(status));
+        }
+        if let Some(runs) = self.slots.take_runs() {
+            out.push(WorkerEvent::Runs(runs));
+        }
+        if let Some(frame) = self.slots.take_live_frame() {
+            out.push(WorkerEvent::LiveFrame(frame));
+        }
         out
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 fn open_review(id: &str) -> std::io::Result<String> {
@@ -283,8 +435,23 @@ fn open_review(id: &str) -> std::io::Result<String> {
     Ok(format!("Opened {}", report.path.display()))
 }
 
-fn send(tx: &Sender<WorkerEvent>, ctx: &Context, ev: WorkerEvent) {
-    let _ = tx.send(ev);
+fn send_discrete(tx: &SyncSender<WorkerEvent>, ctx: &Context, ev: WorkerEvent) {
+    let _ = tx.try_send(ev);
+    ctx.request_repaint();
+}
+
+fn publish_live_frame(slots: &SharedSlots, ctx: &Context, frame: Result<DecodedImage, String>) {
+    slots.set_live_frame(frame);
+    ctx.request_repaint();
+}
+
+fn publish_status(slots: &SharedSlots, ctx: &Context, status: Result<Box<StatusResponse>, String>) {
+    slots.set_status(status);
+    ctx.request_repaint();
+}
+
+fn publish_runs(slots: &SharedSlots, ctx: &Context, runs: Result<Vec<RunMetadata>, String>) {
+    slots.set_runs(runs);
     ctx.request_repaint();
 }
 
@@ -320,10 +487,7 @@ fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
         .map_err(|e| format!("image decode failed: {e}"))?
         .to_rgba8();
     let (width, height) = img.dimensions();
-    let captured_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
+    let captured_ms = now_ms();
     Ok(DecodedImage {
         rgba: img.into_raw(),
         width,
@@ -331,4 +495,49 @@ fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
         bytes_len: bytes.len(),
         captured_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_frame(seq: i64) -> DecodedImage {
+        DecodedImage {
+            rgba: vec![seq as u8; 16],
+            width: 2,
+            height: 2,
+            bytes_len: 16,
+            captured_ms: seq,
+        }
+    }
+
+    #[test]
+    fn live_frame_mailbox_overwrites_without_growing() {
+        let slots = SharedSlots::new(1_000);
+        for seq in 1..=1_000 {
+            slots.set_live_frame(Ok(fake_frame(seq)));
+        }
+        let latest = slots
+            .take_live_frame()
+            .expect("latest frame present")
+            .expect("ok frame");
+        assert_eq!(latest.captured_ms, 1_000);
+        assert!(slots.take_live_frame().is_none());
+    }
+
+    #[test]
+    fn idle_and_hidden_ui_pauses_camera_polling() {
+        let slots = SharedSlots::new(10_000);
+        assert!(slots.should_poll_camera(10_000));
+        assert!(slots.should_poll_camera(10_000 + UI_IDLE_CAMERA_PAUSE_MS));
+        assert!(!slots.should_poll_camera(10_000 + UI_IDLE_CAMERA_PAUSE_MS + 1));
+
+        // Waking up reports that polling had paused.
+        assert!(slots.mark_ui_active(20_000, true));
+        assert!(slots.should_poll_camera(20_500));
+
+        // Switching away from the live tab pauses camera polling even while painting.
+        assert!(!slots.mark_ui_active(20_600, false));
+        assert!(!slots.should_poll_camera(20_700));
+    }
 }
