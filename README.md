@@ -1,44 +1,55 @@
 # pmttm — Print Me To The Moon
 
-Local Rust companion daemon (`pmttmd`), CLI (`pmttm`), and native `eframe` desktop workbench (`pmttm-desktop`) with embedded Playtime Operator Chat (`playtime-chat-ui`) for the Original Prusa CORE One+.
+Local Rust companion stack for the Original Prusa CORE One+:
 
-See [docs/plan.md](docs/plan.md) for the milestone plan.
+- **`pmttmd`** — background daemon wrapping PrusaLink, an on-demand Buddy3D RTSP camera cache, safety-gated print control, optional Buddy UDP metrics, and automatic run/timelapse recording.
+- **`pmttm`** — CLI for status, snapshots, zero-heat bed inspection, uploads, safety arming, run notes, and offline print reviews.
+- **`pmttm-desktop`** — native `eframe` desktop workbench with live camera, temperature plot, USB files, recorded runs, and optional docked [Playtime](https://github.com/aortez/playtime) Operator Chat.
 
 ## Quick start
+
+Requires Rust `1.94+` (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and `ffmpeg` on `PATH` for RTSP camera capture and timelapse stitching.
 
 ```bash
 # Build everything
 cargo build --release --workspace
 
-# Run daemon against mock printer (no hardware required)
+# Try it without hardware (simulated printer + mock camera)
 cargo run -p pmttmd -- --mock --data-dir /tmp/pmttm-mock
 
-# Run daemon against a live Prusa CORE One+ (reads API key from ~/.config/prusa/prusalink)
-pmttmd --printer-url http://prusalink.local --camera-rtsp rtsp://camera.local:554/live
+# Run against a live printer (reads PrusaLink API key from ~/.config/prusa/prusalink)
+pmttmd \
+  --printer-url http://prusalink.local \
+  --camera-rtsp rtsp://camera.local:554/live \
+  --metrics-bind 0.0.0.0:8514   # optional: Buddy UDP metrics (filament sensors, X/Y/Z)
 
-# Launch the native desktop workbench (connects to http://127.0.0.1:7431)
-pmttm-desktop --chat-profile <your-vl-profile>
-# Or preview the embedded Operator Chat offline with zero GPU hold:
-pmttm-desktop --chat-demo
-
-# CLI commands (defaults to http://127.0.0.1:7431)
-pmttm status
-pmttm snapshot -o snap.jpg
-pmttm files
-pmttm runs
-pmttm review --open                  # latest local run
-pmttm review <run-id> -o print.html  # portable snapshot with media
+# Launch the desktop workbench (connects to http://127.0.0.1:7431)
+pmttm-desktop --chat-closed              # monitor without loading a chat model
+pmttm-desktop --chat-demo                # offline Operator Chat preview (no GPU hold)
+pmttm-desktop --chat-profile <profile>   # live Playtime Operator Chat on demand
 ```
 
-## Print reviews
+### Common CLI commands
 
-Choose **Runs → Open review** in the workbench or use `pmttm review`. Each recording gets
-an offline HTML page with its media, notes and telemetry. Add project-specific content
-from a script or by hand. The [review guide](docs/review.md) covers timed markers, images,
-measurement tables, links, extra video and single-file exports.
+All commands talk to `http://127.0.0.1:7431` by default (override with `--url` or `PMTTM_URL`) and support `--json`.
+
+```bash
+pmttm status
+pmttm snapshot -o snap.jpg
+pmttm arm && pmttm inspect-bed --snapshot bed.jpg   # zero-heat XY park to clear gantry view
+pmttm files
+pmttm upload model.bgcode                           # upload only (never auto-starts)
+pmttm arm --bed-clear && pmttm start <usb-path> --bed-clear
+pmttm runs
+pmttm review --open                                 # open latest offline print review
+```
 
 ## Storage & systemd
 
-- Runs are stored under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`).
-- User service unit: [systemd/pmttmd.service](systemd/pmttmd.service). Configure `PMTTM_PRINTER_URL` and optional `PMTTM_CAMERA_RTSP` in `~/.config/pmttm/env`, then manage with `systemctl --user status pmttmd.service`.
-- Embedded Operator Chat uses the `--preset pmttm` preset from [playtime](https://github.com/aortez/playtime).
+- Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`).
+- User service template: [systemd/pmttmd.service](systemd/pmttmd.service). Put `PMTTM_PRINTER_URL` and optional `PMTTM_CAMERA_RTSP` / `PMTTM_METRICS_BIND` in `~/.config/pmttm/env`, then manage with `systemctl --user status pmttmd.service`.
+
+## Further docs
+
+- [docs/review.md](docs/review.md) — offline HTML print reviews, custom JSON contributions (`review.d/`), and portable single-file exports.
+- [docs/plan.md](docs/plan.md) — architecture overview and milestone roadmap.
