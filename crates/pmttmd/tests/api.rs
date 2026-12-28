@@ -327,6 +327,64 @@ async fn pre_print_probing_oscillations_and_final_park_do_not_spam_frames_or_pol
 }
 
 #[tokio::test]
+async fn purge_descent_at_one_percent_does_not_lock_out_short_print_layers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = RunRecorder::new(tmp.path()).unwrap();
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+
+    let make_poll = |state: &str, progress: f64, axis_z: f64, target_nozzle: f64| {
+        pmttmd::backend::PrinterPoll {
+            printer: pmttm_core::PrinterStatus {
+                state: state.into(),
+                axis_z: Some(axis_z),
+                target_nozzle: Some(target_nozzle),
+                ..Default::default()
+            },
+            job: Some(pmttm_core::ActiveJob {
+                id: 12,
+                state: state.into(),
+                progress,
+                time_remaining_s: Some(600),
+                time_printing_s: Some(60),
+                file_name: Some("spacer.bgcode".into()),
+                display_name: Some("spacer.bgcode".into()),
+                file_path: Some("/usb/spacer.bgcode".into()),
+                size_bytes: Some(1024),
+            }),
+            storage: pmttm_core::StorageInfo::default(),
+        }
+    };
+
+    // Preheat at Z=15.0, then progress ticks to 1% mid-descent through purge Z=7.0
+    // (and even a paused clearance sample), then descends to layer 1 (Z=0.2) and
+    // prints 16 layers up to Z=3.2 before cooling lift to Z=4.2 and park to Z=168.0.
+    for (progress, z, target) in [
+        (0.0, 267.7, 170.0),
+        (0.0, 15.0, 230.0),
+        (1.0, 7.0, 230.0),
+        (3.0, 0.2, 230.0),
+        (16.0, 0.4, 230.0),
+        (24.0, 0.6, 225.0),
+        (98.0, 3.2, 225.0),
+        (99.0, 4.2, 0.0),
+        (100.0, 168.0, 0.0),
+    ] {
+        recorder
+            .on_poll(&make_poll("PRINTING", progress, z, target), &camera)
+            .await;
+    }
+    let active = recorder.active_summary().await.expect("active run");
+    let run_id = active.run_id.clone();
+    recorder
+        .on_poll(&make_poll("FINISHED", 100.0, 167.7, 0.0), &camera)
+        .await;
+
+    let run = recorder.get_run(&run_id).unwrap().run;
+    assert_eq!(run.outcome, RunOutcome::Finished);
+    assert_eq!(run.max_z, Some(3.2));
+}
+
+#[tokio::test]
 async fn udp_metrics_populates_filament_sensors_and_xy_position() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let backend = Arc::new(MockPrinterBackend::new(10.0));

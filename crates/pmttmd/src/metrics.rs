@@ -47,12 +47,22 @@ impl MetricsHub {
         let reader = Arc::clone(&hub);
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
+            let mut logged_first = false;
+            let mut logged_unparsed = false;
             info!(bind = %local_addr, "Buddy UDP metrics listener active");
             loop {
                 match socket.recv_from(&mut buf).await {
-                    Ok((n, _peer)) => {
+                    Ok((n, peer)) => {
                         let text = String::from_utf8_lossy(&buf[..n]);
-                        reader.ingest_packet(&text, now_ms());
+                        let parsed = reader.ingest_packet(&text, now_ms());
+                        if parsed > 0 && !logged_first {
+                            logged_first = true;
+                            info!(peer = %peer, bytes = n, metrics = parsed, "received first Buddy UDP metrics packet");
+                        } else if parsed == 0 && !logged_unparsed {
+                            logged_unparsed = true;
+                            let preview: String = text.chars().take(160).collect();
+                            warn!(peer = %peer, bytes = n, preview = %preview, "received UDP datagram with no recognized InfluxDB metrics");
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "UDP metrics recv error");
@@ -92,26 +102,27 @@ impl MetricsHub {
         }
     }
 
-    pub fn ingest_packet(&self, payload: &str, timestamp_ms: i64) {
+    pub fn ingest_packet(&self, payload: &str, timestamp_ms: i64) -> usize {
         let Ok(mut st) = self.state.write() else {
-            return;
+            return 0;
         };
-        let mut parsed_any = false;
+        let mut parsed_count = 0usize;
         for raw_line in payload.lines() {
             let line = strip_syslog_header(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             if let Some((metric, value)) = parse_influx_line(line) {
-                parsed_any = true;
+                parsed_count += 1;
                 apply_metric(&mut st, metric, value);
             }
         }
-        if parsed_any {
+        if parsed_count > 0 {
             st.configured = true;
             st.last_packet_at_ms = Some(timestamp_ms);
             st.packet_count = st.packet_count.saturating_add(1);
         }
+        parsed_count
     }
 }
 
