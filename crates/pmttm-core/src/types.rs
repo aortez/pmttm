@@ -112,6 +112,26 @@ pub struct SafetyState {
     pub bed_clear_confirmed_at_ms: Option<i64>,
 }
 
+/// Optional live telemetry streamed by Prusa-Firmware-Buddy over UDP
+/// (`Settings -> Network -> Metrics`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LiveMetrics {
+    pub configured: bool,
+    pub last_packet_at_ms: Option<i64>,
+    pub packet_count: u64,
+    pub filament_loaded: Option<bool>,
+    pub filament_sensor_state: Option<String>,
+    pub side_filament_loaded: Option<bool>,
+    pub side_filament_sensor_state: Option<String>,
+    pub fsensor_raw: Option<i64>,
+    pub side_fsensor_raw: Option<i64>,
+    pub loadcell: Option<f64>,
+    pub pos_x: Option<f64>,
+    pub pos_y: Option<f64>,
+    pub pos_z: Option<f64>,
+    pub loaded_filament: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub timestamp_ms: i64,
@@ -124,6 +144,8 @@ pub struct StatusResponse {
     pub camera: CameraStatus,
     pub recording: Option<ActiveRecording>,
     pub safety: SafetyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<LiveMetrics>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

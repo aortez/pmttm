@@ -194,12 +194,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     s.printer.temp_bed.unwrap_or(0.0),
                     s.printer.target_bed.unwrap_or(0.0)
                 );
-                println!(
-                    "Fans/Z:  hotend {} RPM  print {} RPM  Z={:.2} mm",
-                    s.printer.fan_hotend.unwrap_or(0),
-                    s.printer.fan_print.unwrap_or(0),
-                    s.printer.axis_z.unwrap_or(0.0)
-                );
+                if let (Some(x), Some(y)) = (s.printer.axis_x, s.printer.axis_y) {
+                    println!(
+                        "Fans/XYZ: hotend {} RPM  print {} RPM  X={:.1} Y={:.1} Z={:.2} mm",
+                        s.printer.fan_hotend.unwrap_or(0),
+                        s.printer.fan_print.unwrap_or(0),
+                        x,
+                        y,
+                        s.printer.axis_z.unwrap_or(0.0)
+                    );
+                } else {
+                    println!(
+                        "Fans/Z:  hotend {} RPM  print {} RPM  Z={:.2} mm",
+                        s.printer.fan_hotend.unwrap_or(0),
+                        s.printer.fan_print.unwrap_or(0),
+                        s.printer.axis_z.unwrap_or(0.0)
+                    );
+                }
+                if let Some(m) = &s.metrics {
+                    let fmt_fs = |loaded: Option<bool>, raw: Option<&str>| match (loaded, raw) {
+                        (Some(true), _) => "loaded".to_owned(),
+                        (Some(false), _) => "empty".to_owned(),
+                        (None, Some(r)) => r.to_owned(),
+                        (None, None) => "?".to_owned(),
+                    };
+                    println!(
+                        "Metrics: extruder={} side={} packets={}",
+                        fmt_fs(m.filament_loaded, m.filament_sensor_state.as_deref()),
+                        fmt_fs(
+                            m.side_filament_loaded,
+                            m.side_filament_sensor_state.as_deref()
+                        ),
+                        m.packet_count
+                    );
+                }
                 if let Some(job) = &s.job {
                     println!(
                         "Job #{}:  {}  {:.1}%  remaining={}s",
