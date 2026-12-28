@@ -382,11 +382,16 @@ async fn udp_metrics_populates_filament_sensors_and_xy_position() {
 
 #[test]
 fn inspect_bed_gcode_never_heats_extrudes_or_probes_z() {
-    let gcode = pmttmd::server::build_inspect_bed_gcode(Some(15.0), Some(150.0), None);
+    let gcode = pmttmd::server::build_inspect_bed_gcode(Some(15.0), Some(150.0), None, Some(0.4));
+    assert!(gcode.contains("M17"));
+    assert!(gcode.contains("M862.1 P0.4 A0 F1"));
     assert!(gcode.contains("M862.3 P \"COREONE\""));
+    assert!(gcode.contains("M862.5 P2"));
+    assert!(gcode.contains("M862.6 P\"Input shaper\""));
     assert!(gcode.contains("G28 X Y"));
     assert!(gcode.contains("G0 X240 Y210"));
     assert!(gcode.contains("G0 Z150.0"));
+    assert!(gcode.contains("M84"));
     for forbidden in ["M104", "M109", "M140", "M190", "G28 Z", "G28\n", " E"] {
         assert!(
             !gcode.contains(forbidden),
@@ -395,7 +400,8 @@ fn inspect_bed_gcode_never_heats_extrudes_or_probes_z() {
     }
 
     // Never reduces Z clearance when bed is already lowered.
-    let lowered = pmttmd::server::build_inspect_bed_gcode(Some(168.1), Some(150.0), None);
+    let lowered =
+        pmttmd::server::build_inspect_bed_gcode(Some(168.1), Some(150.0), None, Some(0.4));
     assert!(!lowered.contains("G0 Z"));
 }
 

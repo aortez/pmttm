@@ -332,9 +332,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .inspect_bed(&InspectBedRequest { target_z, model })
                 .await?;
             if let Some(dst) = snapshot {
-                for _ in 0..30 {
+                for step in 0..45 {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if let Ok(st) = client.status().await
+                    if step >= 2
+                        && let Ok(st) = client.status().await
                         && st.printer.is_ready_to_start()
                     {
                         break;

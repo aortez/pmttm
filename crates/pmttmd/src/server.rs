@@ -336,13 +336,23 @@ pub fn build_inspect_bed_gcode(
     current_z: Option<f64>,
     target_z: Option<f64>,
     model: Option<&str>,
+    nozzle_diameter: Option<f64>,
 ) -> String {
     let mut lines = vec![
         "; pmttm zero-heat bed inspection move (no heaters, no extrusion, no Z probe)".to_owned(),
+        "M17 ; enable steppers".to_owned(),
     ];
+    let nozzle = nozzle_diameter
+        .filter(|d| d.is_finite() && *d > 0.0 && *d <= 2.0)
+        .unwrap_or(0.4);
     let model_name = model.unwrap_or("COREONE").trim();
     if !model_name.is_empty() && !model_name.contains(['"', '\r', '\n']) {
+        // Full Prusa Buddy compatibility header avoids the "G-code isn't fully
+        // compatible" ATTENTION dialog on CORE One / Input Shaper printers.
+        lines.push(format!("M862.1 P{nozzle:.1} A0 F1 ; nozzle check"));
         lines.push(format!("M862.3 P \"{model_name}\" ; printer model check"));
+        lines.push("M862.5 P2 ; g-code level check".to_owned());
+        lines.push("M862.6 P\"Input shaper\" ; FW feature check".to_owned());
     }
     lines.push("G90 ; absolute positioning".to_owned());
     lines.push("G28 X Y ; sensorless X/Y home only (never probes Z onto plate)".to_owned());
@@ -361,6 +371,7 @@ pub fn build_inspect_bed_gcode(
         }
     }
     lines.push("M400 ; wait for moves to complete".to_owned());
+    lines.push("M84 ; disable motors (satisfies Buddy file-completeness check)".to_owned());
     lines.join("\n") + "\n"
 }
 
@@ -390,7 +401,12 @@ async fn post_inspect_bed(
         );
     }
 
-    let gcode = build_inspect_bed_gcode(poll.printer.axis_z, req.target_z, req.model.as_deref());
+    let gcode = build_inspect_bed_gcode(
+        poll.printer.axis_z,
+        req.target_z,
+        req.model.as_deref(),
+        poll.printer.nozzle_diameter,
+    );
     let remote_path = match state
         .backend
         .upload_file(INSPECT_BED_FILENAME, Bytes::from(gcode), true)
