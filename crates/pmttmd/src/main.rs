@@ -8,6 +8,7 @@ use clap::Parser;
 use pmttm_core::{DEFAULT_BIND, DEFAULT_PRINTER_URL, default_api_key_file, default_data_dir};
 use pmttmd::backend::{MockPrinterBackend, PrinterBackend, PrusaLinkBackend};
 use pmttmd::camera::{CameraHub, CameraSource};
+use pmttmd::health::{HealthWatchConfig, HealthWatcher, VisionCheckConfig};
 use pmttmd::metrics::MetricsHub;
 use pmttmd::recorder::RunRecorder;
 use pmttmd::server::{AppState, router};
@@ -72,6 +73,26 @@ struct Args {
     /// Seconds without a fresh camera frame before closing a video segment cleanly on stall.
     #[arg(long, env = "PMTTM_RECORD_VIDEO_STALL_SECS", default_value_t = 5)]
     record_video_stall_secs: u64,
+
+    /// Opt-in: automatically pause (never cancel) an active print on confirmed critical health alerts.
+    #[arg(long, env = "PMTTM_AUTO_PAUSE_ON_CRITICAL", default_value_t = false)]
+    auto_pause_on_critical: bool,
+
+    /// Optional OpenAI-compatible vision endpoint URL for periodic print-failure checks.
+    #[arg(long, env = "PMTTM_VISION_CHECK_URL")]
+    vision_check_url: Option<String>,
+
+    /// Model name to pass to --vision-check-url.
+    #[arg(long, env = "PMTTM_VISION_CHECK_MODEL")]
+    vision_check_model: Option<String>,
+
+    /// Optional file containing a Bearer API key for --vision-check-url.
+    #[arg(long, env = "PMTTM_VISION_CHECK_API_KEY_FILE")]
+    vision_check_api_key_file: Option<PathBuf>,
+
+    /// Interval in seconds between automated periodic vision health checks during active prints.
+    #[arg(long, env = "PMTTM_VISION_CHECK_INTERVAL_SECS", default_value_t = 180)]
+    vision_check_interval_secs: u64,
 
     /// Run against an in-memory simulated printer & mock camera (no hardware required).
     #[arg(long)]
@@ -150,12 +171,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(addr) => MetricsHub::bind(addr).await?,
         None => MetricsHub::disabled(),
     };
-    let state = AppState::with_metrics(backend, camera, recorder, metrics);
+    let vision = match args
+        .vision_check_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        Some(url) => {
+            let model = args
+                .vision_check_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .ok_or("--vision-check-model is required when --vision-check-url is set")?
+                .to_owned();
+            let api_key = match args.vision_check_api_key_file {
+                Some(path) => {
+                    let key = fs::read_to_string(&path)
+                        .map_err(|e| {
+                            format!("failed to read vision API key from {}: {e}", path.display())
+                        })?
+                        .trim()
+                        .to_owned();
+                    (!key.is_empty()).then_some(key)
+                }
+                None => None,
+            };
+            Some(VisionCheckConfig {
+                endpoint_url: url.to_owned(),
+                model,
+                api_key,
+                interval: Duration::from_secs(args.vision_check_interval_secs.max(15)),
+                min_progress: 2.0,
+                min_confidence: 0.7,
+                confirm_count: 2,
+            })
+        }
+        None => None,
+    };
+    let health = Arc::new(HealthWatcher::new(HealthWatchConfig {
+        auto_pause_on_critical: args.auto_pause_on_critical,
+        vision,
+        ..Default::default()
+    })?);
+    let state = AppState::with_all(backend, camera, recorder, metrics, health);
 
     // Perform an initial poll before accepting traffic, then run background poller.
     let _ = state.refresh_poll().await;
     let poller_handle =
         Arc::clone(&state).spawn_poller(Duration::from_millis(args.poll_ms.max(250)));
+    let vision_handle = Arc::clone(&state).spawn_vision_watcher();
 
     let listener = TcpListener::bind(args.bind).await?;
     info!(
@@ -175,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     let _ = poller_handle.await;
+    let _ = vision_handle.await;
     state.recorder.shutdown().await;
     Ok(())
 }

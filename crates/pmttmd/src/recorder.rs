@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pmttm_core::{
-    ActiveRecording, AddNoteRequest, RunDetailResponse, RunMetadata, RunNote, RunOutcome,
-    TelemetryPoint, sanitize_slug,
+    ActiveRecording, AddNoteRequest, HealthAlert, RunDetailResponse, RunMetadata, RunNote,
+    RunOutcome, TelemetryPoint, sanitize_slug,
 };
 use time::OffsetDateTime;
 use time::format_description::parse_borrowed;
@@ -48,6 +48,13 @@ struct ActiveRun {
 }
 
 pub const INSPECT_BED_FILENAME: &str = "pmttm_inspect_bed.gcode";
+
+/// Snapshot of recorder state produced by [`RunRecorder::on_poll`].
+#[derive(Clone, Debug, Default)]
+pub struct PollRecordState {
+    pub active_run_id: Option<String>,
+    pub suppressed_utility: bool,
+}
 
 struct UtilitySuppression {
     remote_path: String,
@@ -164,6 +171,10 @@ impl RunRecorder {
                     meta.video_ready = true;
                     meta.video_segments = segments.len() as u32;
                 }
+                let alerts = load_alerts(&entry.path());
+                if !alerts.is_empty() {
+                    meta.alert_count = meta.alert_count.max(alerts.len() as u32);
+                }
                 let _ = write_json_atomic(&meta_path, &meta);
             }
         }
@@ -223,6 +234,27 @@ impl RunRecorder {
         guard.push(handle);
     }
 
+    /// Persist a health alert into the matching active run's `alerts.ndjson`
+    /// so it appears in `GET /api/v1/runs/{id}` and `pmttm-review.html`.
+    /// When `expected_run_id` is supplied, stale alerts from an earlier run are ignored.
+    pub async fn record_alert_for_run(&self, expected_run_id: Option<&str>, alert: &HealthAlert) {
+        let mut guard = self.active.lock().await;
+        let Some(run) = guard.as_mut() else {
+            return;
+        };
+        if let Some(expected) = expected_run_id
+            && run.meta.id != expected
+        {
+            return;
+        }
+        if let Err(err) = append_record(&run.dir.join("alerts.ndjson"), alert) {
+            warn!(error = %err, dir = %run.dir.display(), "failed to append alerts.ndjson");
+            return;
+        }
+        run.meta.alert_count += 1;
+        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+    }
+
     pub async fn active_summary(&self) -> Option<ActiveRecording> {
         let guard = self.active.lock().await;
         guard.as_ref().map(|r| ActiveRecording {
@@ -238,9 +270,13 @@ impl RunRecorder {
         })
     }
 
-    pub async fn on_poll(self: &Arc<Self>, poll: &PrinterPoll, camera: &Arc<CameraHub>) {
+    pub async fn on_poll(
+        self: &Arc<Self>,
+        poll: &PrinterPoll,
+        camera: &Arc<CameraHub>,
+    ) -> PollRecordState {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return;
+            return PollRecordState::default();
         }
         let state = poll.printer.normalized_state();
         let is_active = poll.printer.is_active_print();
@@ -253,7 +289,10 @@ impl RunRecorder {
         if is_active && self.is_suppressed_utility_job(poll, now).await {
             let guard = self.active.lock().await;
             if guard.is_none() {
-                return;
+                return PollRecordState {
+                    active_run_id: None,
+                    suppressed_utility: true,
+                };
             }
         }
         if !is_active {
@@ -265,11 +304,12 @@ impl RunRecorder {
 
         let mut to_finalize: Option<(RunMetadata, PathBuf, i64, Option<VideoSession>)> = None;
         let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
+        let active_run_id: Option<String>;
 
         {
             let mut guard = self.active.lock().await;
             if self.shutting_down.load(Ordering::SeqCst) {
-                return;
+                return PollRecordState::default();
             }
 
             // If a different job started while a previous run was still open, close the old one.
@@ -453,6 +493,7 @@ impl RunRecorder {
             if guard.is_none() {
                 camera.set_recording_active(false);
             }
+            active_run_id = guard.as_ref().map(|r| r.meta.id.clone());
         }
 
         // Capture frame outside the mutex so camera I/O never blocks HTTP handlers.
@@ -514,6 +555,11 @@ impl RunRecorder {
             });
             self.track_finalizer(handle).await;
         }
+
+        PollRecordState {
+            active_run_id,
+            suppressed_utility: false,
+        }
     }
 
     // An operator may add a note while the final snapshot or ffmpeg is in flight.
@@ -545,6 +591,10 @@ impl RunRecorder {
                     meta.video_segments = indexed;
                     meta.video_ready = true;
                 }
+                let alert_n = load_alerts(&entry.path()).len() as u32;
+                if alert_n > meta.alert_count {
+                    meta.alert_count = alert_n;
+                }
                 runs.push(meta);
             }
         }
@@ -575,10 +625,16 @@ impl RunRecorder {
             run.video_segments = indexed;
             run.video_ready = true;
         }
+        let alerts = load_alerts(&dir);
+        let alert_n = alerts.len() as u32;
+        if alert_n > run.alert_count {
+            run.alert_count = alert_n;
+        }
         Ok(RunDetailResponse {
             run,
             frames,
             video_segments,
+            alerts,
         })
     }
 
@@ -804,6 +860,7 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         timelapse_ready: false,
         video_ready: false,
         video_segments: 0,
+        alert_count: 0,
         rating: None,
         notes: Vec::new(),
     };
@@ -860,6 +917,17 @@ fn infer_outcome(state: &str, final_progress: f64) -> RunOutcome {
 
 fn append_telemetry(dir: &Path, point: &TelemetryPoint) -> std::io::Result<()> {
     append_record(&dir.join("telemetry.ndjson"), point)
+}
+
+fn load_alerts(dir: &Path) -> Vec<HealthAlert> {
+    let path = dir.join("alerts.ndjson");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<HealthAlert>(line).ok())
+        .collect()
 }
 
 fn append_record(path: &Path, point: &impl serde::Serialize) -> std::io::Result<()> {

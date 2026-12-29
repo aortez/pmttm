@@ -59,6 +59,8 @@ pub enum UiCommand {
     },
     SaveSnapshot(PathBuf),
     SetCameraLive(bool),
+    AckAlert(String),
+    RunVisionCheck,
 }
 
 #[derive(Debug)]
@@ -183,6 +185,7 @@ impl DaemonWorker {
         let (ev_tx, ev_rx) = mpsc::sync_channel::<WorkerEvent>(DISCRETE_EVENT_QUEUE_CAP);
         let slots = Arc::new(SharedSlots::new(now_ms()));
         let worker_slots = Arc::clone(&slots);
+        let vision_inflight = Arc::new(AtomicBool::new(false));
 
         thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -363,6 +366,66 @@ impl DaemonWorker {
                                 }
                                 UiCommand::SetCameraLive(live) => {
                                     camera_live = live;
+                                }
+                                UiCommand::AckAlert(alert_id) => {
+                                    let res = client
+                                        .ack_alert(&alert_id)
+                                        .await
+                                        .map(|a| a.message)
+                                        .map_err(|e| e.to_string());
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
+                                    publish_status(&worker_slots, &ctx, st);
+                                }
+                                UiCommand::RunVisionCheck => {
+                                    if vision_inflight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_err()
+                                    {
+                                        send_discrete(
+                                            &ev_tx,
+                                            &ctx,
+                                            WorkerEvent::Action(Err(
+                                                "Vision check already in progress".into(),
+                                            )),
+                                        );
+                                        continue;
+                                    }
+                                    // Run VLM inference on a separate task so emergency STOP,
+                                    // Pause, status polling, and live camera never block.
+                                    let bg_client = client.clone();
+                                    let bg_tx = ev_tx.clone();
+                                    let bg_ctx = ctx.clone();
+                                    let bg_slots = Arc::clone(&worker_slots);
+                                    let bg_flag = Arc::clone(&vision_inflight);
+                                    tokio::spawn(async move {
+                                        let res = bg_client
+                                            .run_vision_check()
+                                            .await
+                                            .map(|v| {
+                                                format!(
+                                                    "Vision check: {} ({}, {:.0}%) — {}",
+                                                    v.status,
+                                                    v.issue,
+                                                    v.confidence * 100.0,
+                                                    v.summary
+                                                )
+                                            })
+                                            .map_err(|e| e.to_string());
+                                        send_discrete(&bg_tx, &bg_ctx, WorkerEvent::Action(res));
+                                        let st = bg_client
+                                            .status()
+                                            .await
+                                            .map(Box::new)
+                                            .map_err(|e| e.to_string());
+                                        publish_status(&bg_slots, &bg_ctx, st);
+                                        bg_flag.store(false, Ordering::SeqCst);
+                                    });
                                 }
                             }
                         }
@@ -550,5 +613,74 @@ mod tests {
         // Switching away from the live tab pauses camera polling even while painting.
         assert!(!slots.mark_ui_active(20_600, false));
         assert!(!slots.should_poll_camera(20_700));
+    }
+
+    #[test]
+    fn slow_vision_check_does_not_delay_emergency_stop() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_hit = Arc::new(AtomicBool::new(false));
+        let stop_hit_bg = Arc::clone(&stop_hit);
+        let check_started = Arc::new(AtomicBool::new(false));
+        let check_started_bg = Arc::clone(&check_started);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let stop_hit_bg = Arc::clone(&stop_hit_bg);
+                let check_started_bg = Arc::clone(&check_started_bg);
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let body = if line.starts_with("POST /api/v1/health-check ") {
+                        check_started_bg.store(true, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(1_500));
+                        r#"{"checked_at_ms":1,"status":"ok","issue":"none","confidence":0.9,"summary":"ok"}"#
+                    } else if line.starts_with("POST /api/v1/job/stop ") {
+                        stop_hit_bg.store(true, Ordering::SeqCst);
+                        r#"{"ok":true,"message":"stopped"}"#
+                    } else if line.starts_with("GET /api/v1/files") {
+                        r#"{"storage":"usb","path":"/usb/","files":[]}"#
+                    } else if line.starts_with("GET /api/v1/runs") {
+                        r#"{"runs":[]}"#
+                    } else {
+                        r#"{"ok":true,"message":"ok"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let worker = DaemonWorker::spawn(format!("http://{addr}"), false, Context::default());
+        worker.send(UiCommand::RunVisionCheck);
+        let wait_start = Instant::now();
+        while !check_started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(check_started.load(Ordering::SeqCst));
+
+        // Send STOP while the 1.5s vision check is still blocked on HTTP response.
+        let stop_sent = Instant::now();
+        worker.send(UiCommand::Stop);
+        while !stop_hit.load(Ordering::SeqCst) && stop_sent.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stop_hit.load(Ordering::SeqCst));
+        assert!(
+            stop_sent.elapsed() < Duration::from_millis(400),
+            "STOP was delayed by slow vision check: {:?}",
+            stop_sent.elapsed()
+        );
     }
 }

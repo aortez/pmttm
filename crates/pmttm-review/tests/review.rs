@@ -227,3 +227,27 @@ fn recorded_video_segments_render_stall_gap_markers_and_embed_cleanly() {
         2
     );
 }
+
+#[test]
+fn health_alerts_ndjson_renders_timeline_markers() {
+    let tmp = tempdir().unwrap();
+    let dir = recording(tmp.path(), "alertrun", 10_000);
+    fs::write(
+        dir.join("alerts.ndjson"),
+        "{\"id\":\"vision_anomaly-1\",\"kind\":\"vision_anomaly\",\"severity\":\"critical\",\"message\":\"Vision check (air_printing, 92%): No part growth\",\"suggested_action\":null,\"detected_at_ms\":15000,\"updated_at_ms\":15000,\"active\":true,\"acknowledged\":false,\"auto_paused\":true,\"confidence\":0.92}\n",
+    )
+    .unwrap();
+    let report = generate(&dir, None).unwrap();
+    assert!(report.warnings.is_empty());
+    let page = payload(&fs::read_to_string(&report.path).unwrap());
+    let markers = page["alert_markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["label"], "Critical alert");
+    assert_eq!(markers[0]["at_s"], 5.0);
+    assert!(
+        markers[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("(auto-paused)")
+    );
+}

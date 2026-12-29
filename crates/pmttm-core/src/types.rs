@@ -136,6 +136,51 @@ pub struct LiveMetrics {
     pub loaded_filament: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HealthAlert {
+    pub id: String,
+    pub kind: String,
+    pub severity: AlertSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<String>,
+    pub detected_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub active: bool,
+    pub acknowledged: bool,
+    pub auto_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VisionCheckSummary {
+    pub checked_at_ms: i64,
+    pub status: String,
+    pub issue: String,
+    pub confidence: f64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HealthWatcherStatus {
+    pub auto_pause_enabled: bool,
+    pub vision_configured: bool,
+    pub active_alerts: Vec<HealthAlert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_vision_check: Option<VisionCheckSummary>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub timestamp_ms: i64,
@@ -150,6 +195,8 @@ pub struct StatusResponse {
     pub safety: SafetyState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<LiveMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthWatcherStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +301,8 @@ pub struct RunMetadata {
     pub video_ready: bool,
     #[serde(default)]
     pub video_segments: u32,
+    #[serde(default)]
+    pub alert_count: u32,
     pub rating: Option<u8>,
     pub notes: Vec<RunNote>,
 }
@@ -269,6 +318,8 @@ pub struct RunDetailResponse {
     pub frames: Vec<String>,
     #[serde(default)]
     pub video_segments: Vec<VideoSegment>,
+    #[serde(default)]
+    pub alerts: Vec<HealthAlert>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

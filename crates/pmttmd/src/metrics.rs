@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use pmttm_core::LiveMetrics;
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::camera::now_ms;
@@ -18,10 +19,26 @@ use crate::camera::now_ms;
 /// Maximum age for backfilling `PrinterStatus.axis_x`/`axis_y` from UDP metrics.
 const FRESH_POSITION_MS: i64 = 15_000;
 
+/// Independent per-sensor monotonic freshness timestamps for print-health checks.
+#[derive(Clone, Debug, Default)]
+pub struct FilamentTelemetryFreshness {
+    pub filament_loaded: Option<bool>,
+    pub filament_updated_at: Option<Instant>,
+    pub side_filament_loaded: Option<bool>,
+    pub side_filament_updated_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MetricsInner {
+    snapshot: LiveMetrics,
+    filament_updated_at: Option<Instant>,
+    side_filament_updated_at: Option<Instant>,
+}
+
 pub struct MetricsHub {
     configured: bool,
     local_addr: Option<SocketAddr>,
-    state: RwLock<LiveMetrics>,
+    state: RwLock<MetricsInner>,
 }
 
 impl MetricsHub {
@@ -29,7 +46,7 @@ impl MetricsHub {
         Arc::new(Self {
             configured: false,
             local_addr: None,
-            state: RwLock::new(LiveMetrics::default()),
+            state: RwLock::new(MetricsInner::default()),
         })
     }
 
@@ -39,8 +56,11 @@ impl MetricsHub {
         let hub = Arc::new(Self {
             configured: true,
             local_addr: Some(local_addr),
-            state: RwLock::new(LiveMetrics {
-                configured: true,
+            state: RwLock::new(MetricsInner {
+                snapshot: LiveMetrics {
+                    configured: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         });
@@ -82,7 +102,19 @@ impl MetricsHub {
         if !self.configured {
             return None;
         }
-        self.state.read().ok().map(|s| s.clone())
+        self.state.read().ok().map(|s| s.snapshot.clone())
+    }
+
+    pub fn filament_freshness(&self) -> Option<FilamentTelemetryFreshness> {
+        if !self.configured {
+            return None;
+        }
+        self.state.read().ok().map(|s| FilamentTelemetryFreshness {
+            filament_loaded: s.snapshot.filament_loaded,
+            filament_updated_at: s.filament_updated_at,
+            side_filament_loaded: s.snapshot.side_filament_loaded,
+            side_filament_updated_at: s.side_filament_updated_at,
+        })
     }
 
     pub fn fresh_xy(&self, now: i64) -> (Option<f64>, Option<f64>) {
@@ -93,17 +125,22 @@ impl MetricsHub {
             return (None, None);
         };
         let fresh = guard
+            .snapshot
             .last_packet_at_ms
             .is_some_and(|ts| now.saturating_sub(ts) <= FRESH_POSITION_MS);
         if fresh {
-            (guard.pos_x, guard.pos_y)
+            (guard.snapshot.pos_x, guard.snapshot.pos_y)
         } else {
             (None, None)
         }
     }
 
     pub fn ingest_packet(&self, payload: &str, timestamp_ms: i64) -> usize {
-        let Ok(mut st) = self.state.write() else {
+        self.ingest_packet_at(payload, timestamp_ms, Instant::now())
+    }
+
+    pub fn ingest_packet_at(&self, payload: &str, timestamp_ms: i64, now_mono: Instant) -> usize {
+        let Ok(mut inner) = self.state.write() else {
             return 0;
         };
         let mut parsed_count = 0usize;
@@ -114,13 +151,13 @@ impl MetricsHub {
             }
             if let Some((metric, value)) = parse_influx_line(line) {
                 parsed_count += 1;
-                apply_metric(&mut st, metric, value);
+                apply_metric(&mut inner, metric, value, now_mono);
             }
         }
         if parsed_count > 0 {
-            st.configured = true;
-            st.last_packet_at_ms = Some(timestamp_ms);
-            st.packet_count = st.packet_count.saturating_add(1);
+            inner.snapshot.configured = true;
+            inner.snapshot.last_packet_at_ms = Some(timestamp_ms);
+            inner.snapshot.packet_count = inner.snapshot.packet_count.saturating_add(1);
         }
         parsed_count
     }
@@ -259,15 +296,18 @@ fn parse_fsensor_bool(val: &FieldValue<'_>) -> Option<bool> {
     }
 }
 
-fn apply_metric(st: &mut LiveMetrics, metric: &str, value: FieldValue<'_>) {
+fn apply_metric(inner: &mut MetricsInner, metric: &str, value: FieldValue<'_>, now_mono: Instant) {
+    let st = &mut inner.snapshot;
     match metric {
         "fsensor" | "fsensor_state" | "extruder_fsensor" => {
             st.filament_loaded = parse_fsensor_bool(&value);
             st.filament_sensor_state = Some(value.as_text());
+            inner.filament_updated_at = Some(now_mono);
         }
         "side_fsensor" | "side_fsensor_state" => {
             st.side_filament_loaded = parse_fsensor_bool(&value);
             st.side_filament_sensor_state = Some(value.as_text());
+            inner.side_filament_updated_at = Some(now_mono);
         }
         "fsensor_raw" => {
             st.fsensor_raw = value.as_i64();
@@ -317,7 +357,7 @@ mod tests {
         );
         hub.ingest_packet(packet, 100_000);
 
-        let st = hub.state.read().unwrap().clone();
+        let st = hub.state.read().unwrap().snapshot.clone();
         assert_eq!(st.packet_count, 1);
         assert_eq!(st.last_packet_at_ms, Some(100_000));
         assert_eq!(st.filament_loaded, Some(true));
@@ -340,10 +380,23 @@ mod tests {
             1_000,
         );
 
-        let st = hub.state.read().unwrap().clone();
+        let st = hub.state.read().unwrap().snapshot.clone();
         assert_eq!(st.filament_loaded, Some(false));
         assert_eq!(st.filament_sensor_state.as_deref(), Some("NF"));
         assert_eq!(st.side_filament_loaded, None);
         assert_eq!(st.side_filament_sensor_state.as_deref(), Some("DI"));
+    }
+
+    #[test]
+    fn unrelated_metrics_do_not_refresh_filament_timestamps() {
+        let hub = MetricsHub::disabled();
+        let t0 = Instant::now();
+        hub.ingest_packet_at("fsensor,n=0 v=\"NF\" 10\n", 1_000, t0);
+        let t1 = t0 + std::time::Duration::from_secs(60);
+        hub.ingest_packet_at("ipos_x v=120.0 20\n", 61_000, t1);
+
+        let guard = hub.state.read().unwrap();
+        assert_eq!(guard.filament_updated_at, Some(t0));
+        assert_eq!(guard.side_filament_updated_at, None);
     }
 }

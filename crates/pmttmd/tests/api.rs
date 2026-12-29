@@ -842,3 +842,308 @@ async fn shutdown_immediately_after_stop_awaits_in_flight_finalizer_and_job_swit
         );
     }
 }
+
+#[tokio::test]
+async fn health_watcher_vision_check_alerts_ack_and_opt_in_auto_pause() {
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Local mock OpenAI-compatible VLM server returning critical air-printing verdicts
+    // and counting how many image_url attachments were sent on each check.
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let image_counts = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
+    let calls_bg = Arc::clone(&vlm_calls);
+    let imgs_bg = Arc::clone(&image_counts);
+
+    let vlm_router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let calls_bg = Arc::clone(&calls_bg);
+            let imgs_bg = Arc::clone(&imgs_bg);
+            async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                let n_imgs = body["messages"][0]["content"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|item| item["type"] == "image_url")
+                            .count()
+                    })
+                    .unwrap_or(0);
+                imgs_bg.lock().await.push(n_imgs);
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"status\":\"critical\",\"issue\":\"air_printing\",\"confidence\":0.92,\"summary\":\"Nozzle climbed without visible layer growth\"}"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let vlm_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vlm");
+    let vlm_addr = vlm_listener.local_addr().expect("vlm addr");
+    tokio::spawn(async move {
+        axum::serve(vlm_listener, vlm_router)
+            .await
+            .expect("vlm serve");
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(5.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::new(tmp.path()).expect("recorder");
+    let health = Arc::new(
+        pmttmd::health::HealthWatcher::new(pmttmd::health::HealthWatchConfig {
+            auto_pause_on_critical: true,
+            vision: Some(pmttmd::health::VisionCheckConfig {
+                endpoint_url: format!("http://{vlm_addr}"),
+                model: "mock-vl".into(),
+                api_key: None,
+                interval: Duration::from_secs(3600),
+                min_progress: 2.0,
+                min_confidence: 0.7,
+                confirm_count: 2,
+            }),
+            ..Default::default()
+        })
+        .expect("health watcher"),
+    );
+    let state = AppState::with_all(
+        backend,
+        camera,
+        recorder,
+        pmttmd::metrics::MetricsHub::disabled(),
+        health,
+    );
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state_for_test = Arc::clone(&state);
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.expect("serve");
+    });
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start print");
+
+    // Advance past 0% warmup (progress = 5.0% >= min_progress 2.0%) so auto-pause is eligible.
+    state_for_test
+        .refresh_poll()
+        .await
+        .expect("poll past warmup");
+
+    // 1st critical vision check raises alert (1 image sent) but does NOT auto-pause yet (confirm_count=2).
+    let first = client.run_vision_check().await.expect("first vision check");
+    assert_eq!(first.status, "critical");
+    assert_eq!(first.issue, "air_printing");
+
+    let st1 = client.status().await.expect("status 1");
+    assert_eq!(st1.printer.normalized_state(), "PRINTING");
+    let h1 = st1.health.expect("health status");
+    assert!(h1.vision_configured);
+    assert_eq!(h1.active_alerts.len(), 1);
+    assert_eq!(h1.active_alerts[0].kind, "vision_anomaly");
+    assert!(!h1.active_alerts[0].auto_paused);
+    let alert_id = h1.active_alerts[0].id.clone();
+
+    // Allow mock camera (10 fps) to advance to a distinct frame seq before 2nd check.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2nd consecutive critical check sends 2 images (reference + current) and actually pauses the printer.
+    let second = client
+        .run_vision_check()
+        .await
+        .expect("second vision check");
+    assert_eq!(second.status, "critical");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*image_counts.lock().await, vec![1, 2]);
+
+    let st2 = client.status().await.expect("status 2");
+    assert_eq!(
+        st2.printer.normalized_state(),
+        "PAUSED",
+        "confirmed 2nd critical vision verdict must actually pause the printer"
+    );
+    assert!(
+        st2.health
+            .as_ref()
+            .unwrap()
+            .active_alerts
+            .iter()
+            .any(|a| a.id == alert_id && a.auto_paused)
+    );
+
+    // Acknowledge the alert via HTTP API.
+    let ack = client.ack_alert(&alert_id).await.expect("ack alert");
+    assert!(ack.ok);
+    let st3 = client.status().await.expect("status 3");
+    assert!(st3.health.as_ref().unwrap().active_alerts[0].acknowledged);
+
+    // Stop print and confirm alert persisted in run detail + offline review with (auto-paused).
+    client.stop_job().await.expect("stop");
+    let runs = client.list_runs().await.expect("runs").runs;
+    assert_eq!(runs.len(), 1);
+    let detail = client.get_run(&runs[0].id).await.expect("detail");
+    assert!(detail.alerts.iter().any(|a| a.auto_paused));
+    assert!(
+        detail
+            .run
+            .notes
+            .iter()
+            .any(|n| n.author == "pmttm-health" && n.text.contains("Auto-paused"))
+    );
+
+    let run_dir = tmp.path().join("runs").join(&runs[0].id);
+    wait_for_review(&run_dir, "(auto-paused)").await;
+}
+
+#[tokio::test]
+async fn concurrent_and_cross_run_vision_checks_are_isolated_and_cannot_pause_wrong_job() {
+    use axum::routing::post;
+    use tokio::sync::Notify;
+
+    let release_first = Arc::new(Notify::new());
+    let first_started = Arc::new(Notify::new());
+    let rel_bg = Arc::clone(&release_first);
+    let started_bg = Arc::clone(&first_started);
+
+    let vlm_router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let rel_bg = Arc::clone(&rel_bg);
+            let started_bg = Arc::clone(&started_bg);
+            async move {
+                started_bg.notify_one();
+                rel_bg.notified().await;
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"status\":\"critical\",\"issue\":\"spaghetti\",\"confidence\":0.95,\"summary\":\"Old job defect\"}"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let vlm_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vlm");
+    let vlm_addr = vlm_listener.local_addr().expect("vlm addr");
+    tokio::spawn(async move {
+        axum::serve(vlm_listener, vlm_router)
+            .await
+            .expect("vlm serve");
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(5.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::new(tmp.path()).expect("recorder");
+    let health = Arc::new(
+        pmttmd::health::HealthWatcher::new(pmttmd::health::HealthWatchConfig {
+            auto_pause_on_critical: true,
+            vision: Some(pmttmd::health::VisionCheckConfig {
+                endpoint_url: format!("http://{vlm_addr}"),
+                model: "mock-vl".into(),
+                api_key: None,
+                interval: Duration::from_secs(3600),
+                min_progress: 2.0,
+                min_confidence: 0.7,
+                confirm_count: 1,
+            }),
+            ..Default::default()
+        })
+        .expect("health watcher"),
+    );
+    let state = AppState::with_all(
+        backend,
+        camera,
+        recorder,
+        pmttmd::metrics::MetricsHub::disabled(),
+        health,
+    );
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state_bg = Arc::clone(&state);
+    tokio::spawn(async move {
+        axum::serve(listener, router(state_bg))
+            .await
+            .expect("serve");
+    });
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start job 1");
+    state.refresh_poll().await.expect("poll job 1");
+
+    // Start slow vision check on job 1.
+    let c1 = client.clone();
+    let check1_task = tokio::spawn(async move { c1.run_vision_check().await });
+    first_started.notified().await;
+
+    // A concurrent overlapping vision check must return 409 Conflict instead of double-counting.
+    let err_busy = client
+        .run_vision_check()
+        .await
+        .expect_err("overlapping check must fail");
+    match err_busy {
+        pmttm_core::ClientError::Api { status, .. } => assert_eq!(status, StatusCode::CONFLICT),
+        other => panic!("expected 409 Conflict, got {other}"),
+    }
+
+    // Stop job 1 and start job 2 while check 1 is still pending.
+    client.stop_job().await.expect("stop job 1");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start job 2");
+    state.refresh_poll().await.expect("poll job 2");
+
+    // Release delayed check 1 -> must be discarded as stale (409) and NEVER pause or alert job 2!
+    release_first.notify_one();
+    let stale_res = check1_task.await.expect("join check1");
+    match stale_res {
+        Err(pmttm_core::ClientError::Api { status, .. }) => {
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        other => panic!("expected 409 StaleRun, got {other:?}"),
+    }
+
+    let st = client.status().await.expect("job 2 status");
+    assert_eq!(
+        st.printer.normalized_state(),
+        "PRINTING",
+        "delayed vision result from job 1 must never pause job 2"
+    );
+    assert!(st.health.unwrap().active_alerts.is_empty());
+}

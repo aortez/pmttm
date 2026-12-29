@@ -8,7 +8,9 @@ use std::io::{self, BufRead, BufReader, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use pmttm_core::{FrameTime, RunMetadata, TIMELAPSE_FPS, TelemetryPoint, VideoSegment};
+use pmttm_core::{
+    AlertSeverity, FrameTime, HealthAlert, RunMetadata, TIMELAPSE_FPS, TelemetryPoint, VideoSegment,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use content::Content;
@@ -32,6 +34,7 @@ struct Review {
     timelapse_fps: Option<u32>,
     videos: Vec<RecordedVideo>,
     video_markers: Vec<VideoMarker>,
+    alert_markers: Vec<VideoMarker>,
     content: Content,
     warnings: Vec<String>,
 }
@@ -344,6 +347,52 @@ impl Review {
             });
         }
 
+        let mut raw_alerts = records::<HealthAlert>(dir, "alerts.ndjson", &mut warnings)?;
+        raw_alerts.sort_by_key(|a| (a.updated_at_ms, a.detected_at_ms));
+        let mut alert_markers = Vec::new();
+        let mut last_seen: BTreeMap<String, (AlertSeverity, bool, bool, String)> = BTreeMap::new();
+        for alert in raw_alerts {
+            let sig = (
+                alert.severity,
+                alert.auto_paused,
+                alert.acknowledged,
+                alert.message.clone(),
+            );
+            let prev = last_seen.get(&alert.id);
+            let ack_only = prev.is_some_and(|(sev, paused, ack, msg)| {
+                *sev == alert.severity
+                    && *paused == alert.auto_paused
+                    && *msg == alert.message
+                    && !*ack
+                    && alert.acknowledged
+            });
+            last_seen.insert(alert.id.clone(), sig);
+            // Acknowledgment updates are retained in alerts.ndjson without
+            // adding noisy duplicate timeline markers in the review page.
+            if ack_only {
+                continue;
+            }
+            let event_ms = alert.updated_at_ms.max(alert.detected_at_ms);
+            let at_s = event_ms
+                .clamp(run.started_at_ms, end)
+                .saturating_sub(run.started_at_ms) as f64
+                / 1000.0;
+            let sev = match alert.severity {
+                AlertSeverity::Critical => "Critical alert",
+                AlertSeverity::Warning => "Warning alert",
+                AlertSeverity::Info => "Health note",
+            };
+            let mut text = alert.message;
+            if alert.auto_paused {
+                text.push_str(" (auto-paused)");
+            }
+            alert_markers.push(VideoMarker {
+                at_s,
+                label: sev.to_owned(),
+                text,
+            });
+        }
+
         let content = Content::load(dir, &mut warnings)?;
         Ok(Self {
             run,
@@ -353,6 +402,7 @@ impl Review {
             timelapse_fps,
             videos,
             video_markers,
+            alert_markers,
             content,
             warnings,
         })

@@ -2,7 +2,7 @@
 
 Local Rust companion stack for the Original Prusa CORE One+:
 
-- **`pmttmd`** — background daemon wrapping PrusaLink, an on-demand Buddy3D RTSP camera cache, safety-gated print control, optional Buddy UDP metrics, and automatic run/timelapse recording.
+- **`pmttmd`** — background daemon wrapping PrusaLink, an on-demand Buddy3D RTSP camera cache, safety-gated print control, optional Buddy UDP metrics, automated print-health watching, and automatic run/timelapse/video recording.
 - **`pmttm`** — CLI for status, snapshots, zero-heat bed inspection, uploads, safety arming, run notes, and offline print reviews.
 - **`pmttm-desktop`** — native `eframe` desktop workbench with live camera, temperature plot, USB files, recorded runs, and optional docked [Playtime](https://github.com/aortez/playtime) Operator Chat.
 
@@ -20,7 +20,9 @@ cargo build --release --workspace
 cargo run -p pmttmd -- --mock --data-dir /tmp/pmttm-mock
 
 # Run against a live printer (reads PrusaLink API key from ~/.config/prusa/prusalink)
-# Optional flags: --record-video (normal-speed MP4 segments), --metrics-bind (Buddy UDP metrics)
+# Optional flags: --record-video (normal-speed MP4 segments), --metrics-bind (Buddy UDP metrics),
+#                 --vision-check-url/--vision-check-model (periodic VLM anomaly checks),
+#                 --auto-pause-on-critical (opt-in auto-pause on confirmed critical alerts)
 pmttmd \
   --printer-url http://prusalink.local \
   --camera-rtsp rtsp://camera.local:554/live \
@@ -46,11 +48,14 @@ pmttm upload model.bgcode                           # upload only (never auto-st
 pmttm arm --bed-clear && pmttm start <usb-path> --bed-clear
 pmttm runs
 pmttm review --open                                 # open latest offline print review
+pmttm ack <alert-id>                                # acknowledge an active print-health alert
+pmttm check                                         # run on-demand VLM check (--vision-check-url)
 ```
 
 ## Storage & systemd
 
-- Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`).
+- Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`), including `telemetry.ndjson`, `frames/`, optional `video/segment_NNN.mp4` (`video.ndjson`), and health alerts in `alerts.ndjson` (rendered as timeline markers in `pmttm-review.html`).
+- Print-health alerts are notification-only by default; `--auto-pause-on-critical` opts into pausing (never cancelling) on sustained critical telemetry faults or 2 consecutive distinct-frame critical VLM verdicts. Acknowledging an alert dismisses notifications without disabling opt-in auto-pause.
 - `pmttm-desktop` persists preferences (default Playtime profile, daemon URL, and startup toggles) in `$XDG_CONFIG_HOME/pmttm/desktop.json` (or `~/.config/pmttm/desktop.json`), editable via **Settings** or overridden per launch with CLI flags.
 - User service template: [systemd/pmttmd.service](systemd/pmttmd.service). Put `PMTTM_PRINTER_URL` and optional `PMTTM_CAMERA_RTSP` / `PMTTM_METRICS_BIND` in `~/.config/pmttm/env`, then manage with `systemctl --user status pmttmd.service`.
 

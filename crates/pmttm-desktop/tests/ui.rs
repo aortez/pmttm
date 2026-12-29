@@ -7,8 +7,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use pmttm_core::{
-    ActiveJob, ActiveRecording, CameraStatus, LiveMetrics, PrinterStatus, RunMetadata, RunOutcome,
-    SafetyState, StatusResponse, StorageInfo,
+    ActiveJob, ActiveRecording, AlertSeverity, CameraStatus, HealthAlert, HealthWatcherStatus,
+    LiveMetrics, PrinterStatus, RunMetadata, RunOutcome, SafetyState, StatusResponse, StorageInfo,
 };
 use pmttm_desktop::app::{DesktopConfig, PmttmApp, WorkbenchTab};
 use pmttm_desktop::chat_dock::pmttm_chat_theme;
@@ -51,6 +51,7 @@ fn sample_status() -> StatusResponse {
         recording: None,
         safety: SafetyState::default(),
         metrics: None,
+        health: None,
     }
 }
 
@@ -211,6 +212,7 @@ fn desktop_workbench_renders_live_and_runs_tabs_with_chat_dock() {
         timelapse_ready: true,
         video_ready: false,
         video_segments: 0,
+        alert_count: 0,
         rating: Some(5),
         notes: Vec::new(),
     }]);
@@ -370,4 +372,63 @@ fn inspect_bed_button_and_filament_telemetry_follow_printer_state() {
         harness.get_by_label("Inspect Bed").rect().right()
             < harness.get_by_label("USB PRINT FILES").rect().left()
     );
+}
+
+#[test]
+fn health_alerts_render_pill_and_banner_without_breaking_layout() {
+    let mut status = sample_status();
+    status.printer.state = "PRINTING".into();
+    status.health = Some(HealthWatcherStatus {
+        auto_pause_enabled: false,
+        vision_configured: true,
+        active_alerts: vec![HealthAlert {
+            id: "hotend_fan_stall-1".into(),
+            kind: "hotend_fan_stall".into(),
+            severity: AlertSeverity::Critical,
+            message: "Hotend cooling fan is at 0 RPM while nozzle is 215.0°C".into(),
+            suggested_action: Some("Pause print".into()),
+            detected_at_ms: 1_798_355_000_000,
+            updated_at_ms: 1_798_355_000_000,
+            active: true,
+            acknowledged: false,
+            auto_paused: false,
+            confidence: None,
+        }],
+        last_vision_check: None,
+    });
+
+    let mut harness = workbench(status.clone());
+    for width in [1440.0, 920.0] {
+        harness.set_size(vec2(width, 720.0)).run();
+        assert!(harness.query_by_label("1 ALERT").is_some());
+        assert!(harness.query_by_label("CRITICAL").is_some());
+        assert!(harness.query_by_label("Acknowledge").is_some());
+        assert!(harness.query_by_label("Check Print").is_some());
+        let ack = harness.get_by_label("Acknowledge").rect();
+        assert!(ack.right() < width);
+    }
+
+    // Acknowledging hides the alert banner and alert pill cleanly.
+    status.health.as_mut().unwrap().active_alerts[0].acknowledged = true;
+    harness.state_mut().set_status_for_test(status);
+    harness.run();
+    assert!(harness.query_by_label("1 ALERT").is_none());
+    assert!(harness.query_by_label("Acknowledge").is_none());
+
+    // Long vision check result in the action banner must truncate without pushing × off-screen.
+    let long_summary = format!(
+        "Vision check: ok (none, 98%) — {}",
+        "clean layers with smooth perimeters and good first-layer adhesion ".repeat(12)
+    );
+    harness
+        .state_mut()
+        .set_action_banner_for_test(true, long_summary);
+    for width in [1440.0, 920.0] {
+        harness.set_size(vec2(width, 720.0)).run();
+        let close = harness.get_by_label("×").rect();
+        assert!(
+            close.right() <= width,
+            "dismiss button overflowed {width}: {close:?}"
+        );
+    }
 }

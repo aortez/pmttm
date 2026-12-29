@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const { run, samples, frames, content, warnings, timelapse_fps: fps, estimated_times: estimated, videos = [], video_markers = [] } =
+const { run, samples, frames, content, warnings, timelapse_fps: fps, estimated_times: estimated, videos = [], video_markers = [], alert_markers = [] } =
     JSON.parse($("review").textContent);
 const archive = $("media") && new Map(Object.entries(JSON.parse($("media").textContent)));
 const cache = new Map();
@@ -81,6 +81,7 @@ function summary() {
     stat("Last progress", Math.round(run.final_progress) + "%");
     if (frames.length) stat("Frames", frames.length);
     if (videos.length) stat("Video", videos.length === 1 ? stamp(videos[0].duration_s) : videos.length + " clips");
+    if (alert_markers.length) stat("Alerts", alert_markers.length);
     if (samples.length) stat("Samples", samples.length);
     if (run.rating != null) stat("Rating", run.rating + " / 5");
     $("filename").textContent = run.display_name;
@@ -104,6 +105,7 @@ function jump(parent, t, mark = false) {
 function contributions() {
     const entries = [
         ...run.notes.map(n => ({ time: relative(n.timestamp_ms), label: n.author, text: n.text })),
+        ...alert_markers.map(m => ({ time: m.at_s, label: m.label, text: m.text, marker: true })),
         ...video_markers.map(m => ({ time: m.at_s, label: m.label, text: m.text, marker: true })),
         ...content.markers.map(m => ({ time: m.at_s, label: m.label, text: m.text, marker: true }))
     ].sort((a, b) => a.time - b.time);
