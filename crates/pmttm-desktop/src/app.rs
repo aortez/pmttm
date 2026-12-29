@@ -1192,7 +1192,7 @@ impl PmttmApp {
                 + 2.0 * f32::from(WORKBENCH_MARGIN);
             egui::Panel::left("pmttm_chat_dock")
                 .resizable(true)
-                .default_size(400.0)
+                .default_size(445.0)
                 .min_size(280.0)
                 .max_size((ui.available_width() - workbench_width).clamp(280.0, 640.0))
                 .frame(
