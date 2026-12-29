@@ -49,6 +49,13 @@ struct ActiveRun {
 
 pub const INSPECT_BED_FILENAME: &str = "pmttm_inspect_bed.gcode";
 
+/// Snapshot of recorder state produced by [`RunRecorder::on_poll`].
+#[derive(Clone, Debug, Default)]
+pub struct PollRecordState {
+    pub active_run_id: Option<String>,
+    pub suppressed_utility: bool,
+}
+
 struct UtilitySuppression {
     remote_path: String,
     expires_at_ms: i64,
@@ -227,13 +234,19 @@ impl RunRecorder {
         guard.push(handle);
     }
 
-    /// Persist a health alert into the currently active run's `alerts.ndjson`
+    /// Persist a health alert into the matching active run's `alerts.ndjson`
     /// so it appears in `GET /api/v1/runs/{id}` and `pmttm-review.html`.
-    pub async fn record_alert(&self, alert: &HealthAlert) {
+    /// When `expected_run_id` is supplied, stale alerts from an earlier run are ignored.
+    pub async fn record_alert_for_run(&self, expected_run_id: Option<&str>, alert: &HealthAlert) {
         let mut guard = self.active.lock().await;
         let Some(run) = guard.as_mut() else {
             return;
         };
+        if let Some(expected) = expected_run_id
+            && run.meta.id != expected
+        {
+            return;
+        }
         if let Err(err) = append_record(&run.dir.join("alerts.ndjson"), alert) {
             warn!(error = %err, dir = %run.dir.display(), "failed to append alerts.ndjson");
             return;
@@ -257,9 +270,13 @@ impl RunRecorder {
         })
     }
 
-    pub async fn on_poll(self: &Arc<Self>, poll: &PrinterPoll, camera: &Arc<CameraHub>) {
+    pub async fn on_poll(
+        self: &Arc<Self>,
+        poll: &PrinterPoll,
+        camera: &Arc<CameraHub>,
+    ) -> PollRecordState {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return;
+            return PollRecordState::default();
         }
         let state = poll.printer.normalized_state();
         let is_active = poll.printer.is_active_print();
@@ -272,7 +289,10 @@ impl RunRecorder {
         if is_active && self.is_suppressed_utility_job(poll, now).await {
             let guard = self.active.lock().await;
             if guard.is_none() {
-                return;
+                return PollRecordState {
+                    active_run_id: None,
+                    suppressed_utility: true,
+                };
             }
         }
         if !is_active {
@@ -284,11 +304,12 @@ impl RunRecorder {
 
         let mut to_finalize: Option<(RunMetadata, PathBuf, i64, Option<VideoSession>)> = None;
         let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
+        let active_run_id: Option<String>;
 
         {
             let mut guard = self.active.lock().await;
             if self.shutting_down.load(Ordering::SeqCst) {
-                return;
+                return PollRecordState::default();
             }
 
             // If a different job started while a previous run was still open, close the old one.
@@ -472,6 +493,7 @@ impl RunRecorder {
             if guard.is_none() {
                 camera.set_recording_active(false);
             }
+            active_run_id = guard.as_ref().map(|r| r.meta.id.clone());
         }
 
         // Capture frame outside the mutex so camera I/O never blocks HTTP handlers.
@@ -532,6 +554,11 @@ impl RunRecorder {
                 refresh_review_async(dir).await;
             });
             self.track_finalizer(handle).await;
+        }
+
+        PollRecordState {
+            active_run_id,
+            suppressed_utility: false,
         }
     }
 

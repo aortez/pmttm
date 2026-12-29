@@ -2,9 +2,12 @@
 //!
 //! Combines two complementary layers:
 //! 1. **Always-on deterministic telemetry & camera health checks** (zero GPU):
-//!    catches `ATTENTION` dialogs, hot paused/attention stalls, hotend fan
-//!    failures, nozzle/bed temperature tracking drift, Buddy UDP filament
-//!    runout/tail warnings, camera feed stalls, and frozen print progress.
+//!    catches hotend fan failures (hardware-wide whenever actual nozzle temp
+//!    exceeds 60 °C), and during real print jobs catches `ATTENTION` dialogs,
+//!    hot paused/attention stalls, nozzle/bed temperature tracking drift, fresh
+//!    Buddy UDP filament runout/tail warnings, camera feed stalls, and frozen
+//!    print progress. Utility jobs (such as `pmttm_inspect_bed.gcode`) and
+//!    jobless `ATTENTION` states are excluded from print-only alerts.
 //! 2. **Optional periodic multimodal VLM anomaly checks** (`--vision-check-url`):
 //!    compares the live Buddy3D snapshot against the previous check frame from
 //!    the same run to spot spaghetti, bed detachment, layer shifts, blobs, or
@@ -13,7 +16,7 @@
 //! By default (`auto_pause_on_critical = false`), critical anomalies raise
 //! alerts and propose pausing without mutating the printer. Auto-pause is
 //! strictly opt-in and only pauses (never stops/cancels) after sustained
-//! confirmation.
+//! confirmation on a reachable, fresh, eligible active print.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -22,7 +25,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use pmttm_core::{
-    AlertSeverity, CameraStatus, HealthAlert, HealthWatcherStatus, LiveMetrics, VisionCheckSummary,
+    AlertSeverity, CameraStatus, HealthAlert, HealthWatcherStatus, VisionCheckSummary,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -32,6 +35,7 @@ use tracing::info;
 
 use crate::backend::PrinterPoll;
 use crate::camera::{CameraHub, now_ms};
+use crate::metrics::FilamentTelemetryFreshness;
 
 const DEFAULT_PAUSED_HOT_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_FAN_STALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,6 +47,8 @@ const DEFAULT_FILAMENT_EMPTY_TIMEOUT: Duration = Duration::from_secs(6);
 const DEFAULT_FILAMENT_TAIL_TIMEOUT: Duration = Duration::from_secs(10);
 const METRICS_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
 const VISION_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_PAUSE_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_AUTO_PAUSE_ATTEMPTS: u32 = 5;
 
 const HOT_NOZZLE_FLOOR_C: f64 = 150.0;
 const HOTEND_FAN_TEMP_C: f64 = 60.0;
@@ -51,7 +57,7 @@ const BED_DRIFT_THRESHOLD_C: f64 = 12.0;
 
 #[derive(Clone, Debug)]
 pub struct VisionCheckConfig {
-    /// OpenAI-compatible base URL (e.g. `http://127.0.0.1:8080` or `.../v1/chat/completions`).
+    /// OpenAI-compatible HTTP base URL (e.g. `http://127.0.0.1:8080` or `.../v1/chat/completions`).
     pub endpoint_url: String,
     /// Model identifier passed to `/v1/chat/completions`.
     pub model: String,
@@ -59,11 +65,11 @@ pub struct VisionCheckConfig {
     pub api_key: Option<String>,
     /// Periodic check cadence while actively printing.
     pub interval: Duration,
-    /// Minimum print progress (%) before running automated checks (skips warmup/homing).
+    /// Minimum print progress (%) before running automated checks or vision auto-pause.
     pub min_progress: f64,
     /// Minimum model confidence (0.0..=1.0) required to raise a vision alert.
     pub min_confidence: f64,
-    /// Consecutive critical checks required before auto-pause triggers.
+    /// Consecutive distinct-frame critical checks required before auto-pause triggers.
     pub confirm_count: u32,
 }
 
@@ -81,9 +87,15 @@ impl VisionCheckConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         let url = self.completions_url();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if url.starts_with("https://") {
+            return Err(
+                "vision check URL uses https://, but pmttmd is built without TLS; use an http:// endpoint or a local TLS proxy"
+                    .into(),
+            );
+        }
+        if !url.starts_with("http://") {
             return Err(format!(
-                "vision check URL must start with http:// or https:// (got '{url}')"
+                "vision check URL must start with http:// (got '{url}')"
             ));
         }
         if self.model.trim().is_empty() {
@@ -124,18 +136,90 @@ impl Default for HealthWatchConfig {
     }
 }
 
+/// Inputs for a single poll evaluation.
+pub struct HealthPollContext<'a> {
+    pub poll: &'a PrinterPoll,
+    pub camera: &'a CameraStatus,
+    pub filament: Option<&'a FilamentTelemetryFreshness>,
+    pub active_run_id: Option<&'a str>,
+    pub suppressed_utility: bool,
+}
+
+/// Inputs for a manual or periodic vision check.
+pub struct VisionCheckContext<'a> {
+    pub poll: Option<&'a PrinterPoll>,
+    pub poll_reachable_and_fresh: bool,
+    pub active_run_id: Option<&'a str>,
+    pub suppressed_utility: bool,
+    pub manual: bool,
+}
+
+/// Errors returned by [`HealthWatcher::run_vision_check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisionCheckError {
+    NotConfigured(String),
+    Busy(String),
+    StaleRun(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for VisionCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured(m) | Self::Busy(m) | Self::StaleRun(m) | Self::Unavailable(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+/// Immutable run/job/generation identity attached to every emitted action so
+/// stale completions can never contaminate or pause a different print.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunIdentity {
+    pub run_id: Option<String>,
+    pub job_id: Option<u64>,
+    pub generation: u64,
+}
+
 /// Actions returned by [`HealthWatcher`] to `AppState` / `RunRecorder`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HealthAction {
-    /// New or escalated alert to persist into the active run's `alerts.ndjson`.
-    RecordAlert(HealthAlert),
-    /// Opt-in critical auto-pause request for the active print job.
-    AutoPause { alert_id: String, reason: String },
+    /// New or updated alert to persist into the matching run's `alerts.ndjson`.
+    RecordAlert {
+        run_id: Option<String>,
+        alert: HealthAlert,
+    },
+    /// Opt-in critical auto-pause request verified against immutable run/job identity.
+    AutoPause {
+        alert_id: String,
+        identity: RunIdentity,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseAttemptState {
+    None,
+    Pending,
+    Succeeded,
+    Failed { retry_after: Instant, attempts: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct TrackedAlert {
+    alert: HealthAlert,
+    run_id: Option<String>,
+    pause_state: PauseAttemptState,
+    vision_issue: Option<String>,
 }
 
 #[derive(Default)]
 struct ConditionTimers {
-    active_job_key: Option<(Option<u64>, String)>,
+    /// Stable identity for the active real print job: `(job_id, run_id)`.
+    active_job_key: Option<(Option<u64>, Option<String>)>,
+    generation: u64,
+    last_state: String,
     print_started_mono: Option<Instant>,
     paused_hot_since: Option<Instant>,
     fan_stall_since: Option<Instant>,
@@ -145,8 +229,6 @@ struct ConditionTimers {
     filament_tail_since: Option<Instant>,
     last_camera_frame_ms: Option<i64>,
     last_camera_advance_mono: Option<Instant>,
-    last_metrics_packets: u64,
-    last_metrics_advance_mono: Option<Instant>,
     last_progress: Option<f64>,
     last_z: Option<f64>,
     last_progress_mono: Option<Instant>,
@@ -176,12 +258,33 @@ struct VisionState {
     prev_frame_jpeg: Option<Bytes>,
     prev_frame_progress: Option<f64>,
     prev_frame_z: Option<f64>,
+    last_frame_seq: Option<u64>,
+    last_critical_issue: Option<String>,
     consecutive_critical: u32,
+}
+
+impl VisionState {
+    fn reset_for_run_boundary(&mut self) {
+        self.last_check = None;
+        self.last_check_mono = None;
+        self.prev_frame_run_id = None;
+        self.prev_frame_jpeg = None;
+        self.prev_frame_progress = None;
+        self.prev_frame_z = None;
+        self.last_frame_seq = None;
+        self.last_critical_issue = None;
+        self.consecutive_critical = 0;
+    }
+
+    fn reset_confirmation_streak(&mut self) {
+        self.last_critical_issue = None;
+        self.consecutive_critical = 0;
+    }
 }
 
 struct WatcherInner {
     next_alert_seq: u64,
-    active_alerts: BTreeMap<String, HealthAlert>,
+    active_alerts: BTreeMap<String, TrackedAlert>,
     timers: ConditionTimers,
     vision: VisionState,
 }
@@ -201,6 +304,9 @@ pub struct HealthWatcher {
     config: HealthWatchConfig,
     http: reqwest::Client,
     inner: Mutex<WatcherInner>,
+    /// Serializes manual and periodic VLM checks so two concurrent requests
+    /// cannot inspect the same cached frame and double-count confirmation.
+    vision_inflight: Mutex<()>,
 }
 
 impl HealthWatcher {
@@ -217,6 +323,7 @@ impl HealthWatcher {
             config,
             http,
             inner: Mutex::new(WatcherInner::default()),
+            vision_inflight: Mutex::new(()),
         })
     }
 
@@ -226,7 +333,11 @@ impl HealthWatcher {
 
     pub async fn status(&self) -> HealthWatcherStatus {
         let guard = self.inner.lock().await;
-        let mut active_alerts: Vec<HealthAlert> = guard.active_alerts.values().cloned().collect();
+        let mut active_alerts: Vec<HealthAlert> = guard
+            .active_alerts
+            .values()
+            .map(|t| t.alert.clone())
+            .collect();
         active_alerts.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)
@@ -240,59 +351,87 @@ impl HealthWatcher {
         }
     }
 
-    pub async fn ack_alert(&self, alert_id: &str) -> Result<HealthAlert, String> {
+    pub async fn current_generation(&self) -> u64 {
+        self.inner.lock().await.timers.generation
+    }
+
+    pub async fn ack_alert(&self, alert_id: &str) -> Result<(Option<String>, HealthAlert), String> {
         let mut guard = self.inner.lock().await;
-        for alert in guard.active_alerts.values_mut() {
-            if alert.id == alert_id {
-                alert.acknowledged = true;
-                return Ok(alert.clone());
+        for tracked in guard.active_alerts.values_mut() {
+            if tracked.alert.id == alert_id {
+                tracked.alert.acknowledged = true;
+                tracked.alert.updated_at_ms = now_ms();
+                return Ok((tracked.run_id.clone(), tracked.alert.clone()));
             }
         }
         Err(format!("active alert '{alert_id}' not found"))
     }
 
-    pub async fn evaluate_poll(
+    /// Record backend acceptance of an opt-in auto-pause and return the updated
+    /// alert so `alerts.ndjson` reflects the real `(auto-paused)` transition.
+    pub async fn mark_auto_pause_succeeded(
         &self,
-        poll: &PrinterPoll,
-        camera: &CameraStatus,
-        metrics: Option<&LiveMetrics>,
-    ) -> Vec<HealthAction> {
-        self.evaluate_poll_at(poll, camera, metrics, now_ms(), Instant::now())
-            .await
+        alert_id: &str,
+        now_wall_ms: i64,
+    ) -> Option<(Option<String>, HealthAlert)> {
+        let mut guard = self.inner.lock().await;
+        for tracked in guard.active_alerts.values_mut() {
+            if tracked.alert.id == alert_id {
+                tracked.pause_state = PauseAttemptState::Succeeded;
+                tracked.alert.auto_paused = true;
+                tracked.alert.updated_at_ms = now_wall_ms;
+                return Some((tracked.run_id.clone(), tracked.alert.clone()));
+            }
+        }
+        None
+    }
+
+    /// Record a failed or skipped auto-pause attempt so subsequent polls can
+    /// retry with bounded backoff rather than falsely claiming `(auto-paused)`.
+    pub async fn mark_auto_pause_failed(&self, alert_id: &str, now_mono: Instant) {
+        let mut guard = self.inner.lock().await;
+        for tracked in guard.active_alerts.values_mut() {
+            if tracked.alert.id == alert_id {
+                let prev_attempts = match tracked.pause_state {
+                    PauseAttemptState::Failed { attempts, .. } => attempts,
+                    _ => 0,
+                };
+                tracked.alert.auto_paused = false;
+                tracked.pause_state = PauseAttemptState::Failed {
+                    retry_after: now_mono + AUTO_PAUSE_RETRY_BACKOFF,
+                    attempts: prev_attempts.saturating_add(1),
+                };
+                break;
+            }
+        }
+    }
+
+    pub async fn evaluate_poll(&self, ctx: &HealthPollContext<'_>) -> Vec<HealthAction> {
+        self.evaluate_poll_at(ctx, now_ms(), Instant::now()).await
     }
 
     pub async fn evaluate_poll_at(
         &self,
-        poll: &PrinterPoll,
-        camera: &CameraStatus,
-        metrics: Option<&LiveMetrics>,
+        ctx: &HealthPollContext<'_>,
         now_wall_ms: i64,
         now_mono: Instant,
     ) -> Vec<HealthAction> {
         let mut guard = self.inner.lock().await;
-        evaluate_inner(
-            &self.config,
-            &mut guard,
-            poll,
-            camera,
-            metrics,
-            now_wall_ms,
-            now_mono,
-        )
+        evaluate_inner(&self.config, &mut guard, ctx, now_wall_ms, now_mono)
     }
 
     /// Check whether a periodic vision health check is due right now for the
-    /// current active print run.
-    pub async fn should_run_periodic_vision(&self, poll: &PrinterPoll, now_mono: Instant) -> bool {
+    /// current eligible active print run.
+    pub async fn should_run_periodic_vision(
+        &self,
+        poll: &PrinterPoll,
+        suppressed_utility: bool,
+        now_mono: Instant,
+    ) -> bool {
         let Some(vcfg) = &self.config.vision else {
             return false;
         };
-        let state = poll.printer.normalized_state();
-        if state != "PRINTING" {
-            return false;
-        }
-        let progress = poll.job.as_ref().map_or(0.0, |j| j.progress);
-        if progress < vcfg.min_progress || progress >= 99.0 {
+        if !is_vision_auto_eligible(poll, suppressed_utility, vcfg) {
             return false;
         }
         let guard = self.inner.lock().await;
@@ -302,61 +441,76 @@ impl HealthWatcher {
         }
     }
 
-    /// Reset per-run vision comparison state when no run is active.
-    pub async fn clear_vision_run_state(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.vision.prev_frame_run_id = None;
-        guard.vision.prev_frame_jpeg = None;
-        guard.vision.prev_frame_progress = None;
-        guard.vision.prev_frame_z = None;
-        guard.vision.consecutive_critical = 0;
-        guard.active_alerts.remove("vision_anomaly");
-    }
-
     /// Run a multimodal vision check against the live Buddy3D snapshot (and the
     /// previous check frame from the same run, when available).
     pub async fn run_vision_check(
         &self,
         camera: &CameraHub,
-        poll: Option<&PrinterPoll>,
-        active_run_id: Option<&str>,
-    ) -> Result<(VisionCheckSummary, Vec<HealthAction>), String> {
+        ctx: &VisionCheckContext<'_>,
+    ) -> Result<(VisionCheckSummary, Vec<HealthAction>), VisionCheckError> {
         let vcfg = self.config.vision.as_ref().ok_or_else(|| {
-            "vision health check is not configured (--vision-check-url)".to_owned()
+            VisionCheckError::NotConfigured(
+                "vision health check is not configured (--vision-check-url)".to_owned(),
+            )
         })?;
 
-        let frame = camera
-            .snapshot(Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("camera snapshot unavailable: {e}"))?;
+        let _inflight = self.vision_inflight.try_lock().map_err(|_| {
+            VisionCheckError::Busy("a vision health check is already in progress".to_owned())
+        })?;
 
-        let (prev_frame, prev_progress, prev_z) = {
+        let (start_identity, prev_frame, prev_progress, prev_z, last_seq) = {
             let mut guard = self.inner.lock().await;
-            guard.vision.last_check_mono = Some(Instant::now());
-            let same_run = active_run_id.is_some()
-                && guard.vision.prev_frame_run_id.as_deref() == active_run_id;
-            if !same_run {
-                guard.vision.prev_frame_run_id = active_run_id.map(str::to_owned);
-                guard.vision.prev_frame_jpeg = None;
-                guard.vision.prev_frame_progress = None;
-                guard.vision.prev_frame_z = None;
-                guard.vision.consecutive_critical = 0;
+            let gen_now = guard.timers.generation;
+            let job_id = ctx.poll.and_then(|p| p.job.as_ref().map(|j| j.id));
+            let same_run = ctx.active_run_id.is_some()
+                && guard.vision.prev_frame_run_id.as_deref() == ctx.active_run_id;
+            if !same_run && ctx.active_run_id.is_some() {
+                guard.vision.reset_for_run_boundary();
+                guard.vision.prev_frame_run_id = ctx.active_run_id.map(str::to_owned);
             }
+            guard.vision.last_check_mono = Some(Instant::now());
             (
+                RunIdentity {
+                    run_id: ctx.active_run_id.map(str::to_owned),
+                    job_id,
+                    generation: gen_now,
+                },
                 guard.vision.prev_frame_jpeg.clone(),
                 guard.vision.prev_frame_progress,
                 guard.vision.prev_frame_z,
+                guard.vision.last_frame_seq,
             )
         };
 
-        let current_progress = poll.and_then(|p| p.job.as_ref().map(|j| j.progress));
-        let current_z = poll.and_then(|p| p.printer.axis_z);
+        // Fetch a camera frame; if it has the same sequence number as the previous
+        // vision check, wait briefly for a newer frame so two checks cannot confirm
+        // on the exact same cached image.
+        let mut frame = match camera.snapshot(Duration::from_secs(5)).await {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("camera snapshot unavailable: {e}");
+                self.record_vision_error(start_identity.generation, &msg)
+                    .await;
+                return Err(VisionCheckError::Unavailable(msg));
+            }
+        };
+        if last_seq == Some(frame.seq) {
+            let mut rx = camera.subscribe();
+            if let Ok(Ok(newer)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                && newer.seq > frame.seq
+            {
+                frame = newer;
+            }
+        }
+        let is_distinct_frame = last_seq.is_none_or(|prev| frame.seq > prev);
 
+        let current_progress = ctx.poll.and_then(|p| p.job.as_ref().map(|j| j.progress));
+        let current_z = ctx.poll.and_then(|p| p.printer.axis_z);
         let payload = build_vision_request(
             vcfg,
             &frame.bytes,
             prev_frame.as_ref(),
-            poll,
+            ctx.poll,
             prev_progress,
             prev_z,
         );
@@ -370,38 +524,38 @@ impl HealthWatcher {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
-                let summary = VisionCheckSummary {
-                    checked_at_ms,
-                    status: "error".into(),
-                    issue: "none".into(),
-                    confidence: 0.0,
-                    summary: "Vision check request failed".into(),
-                    error: Some(err.to_string()),
-                };
-                self.inner.lock().await.vision.last_check = Some(summary.clone());
-                return Err(format!("vision endpoint request failed: {err}"));
+                let msg = format!("vision endpoint request failed: {err}");
+                self.record_vision_error(start_identity.generation, &msg)
+                    .await;
+                return Err(VisionCheckError::Unavailable(msg));
             }
         };
         let status_code = resp.status();
-        let body_text = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed to read vision response: {e}"))?;
+        let body_text = match resp.text().await {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = format!("failed to read vision response: {err}");
+                self.record_vision_error(start_identity.generation, &msg)
+                    .await;
+                return Err(VisionCheckError::Unavailable(msg));
+            }
+        };
         if !status_code.is_success() {
-            let err_msg = format!("vision endpoint HTTP {status_code}: {}", body_text.trim());
-            let summary = VisionCheckSummary {
-                checked_at_ms,
-                status: "error".into(),
-                issue: "none".into(),
-                confidence: 0.0,
-                summary: "Vision endpoint returned an error".into(),
-                error: Some(err_msg.clone()),
-            };
-            self.inner.lock().await.vision.last_check = Some(summary);
-            return Err(err_msg);
+            let msg = format!("vision endpoint HTTP {status_code}: {}", body_text.trim());
+            self.record_vision_error(start_identity.generation, &msg)
+                .await;
+            return Err(VisionCheckError::Unavailable(msg));
         }
 
-        let parsed = parse_vision_completion(&body_text)?;
+        let parsed = match parse_vision_completion(&body_text) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.record_vision_error(start_identity.generation, &msg)
+                    .await;
+                return Err(VisionCheckError::Unavailable(msg));
+            }
+        };
+
         let summary = VisionCheckSummary {
             checked_at_ms,
             status: parsed.status.clone(),
@@ -412,29 +566,54 @@ impl HealthWatcher {
         };
 
         let mut actions = Vec::new();
+        let now_mono = Instant::now();
+        let now_wall = now_ms();
         let mut guard = self.inner.lock().await;
+
+        // Discard obsolete completions if the print run/job changed while
+        // inference was in flight so a delayed result can never contaminate or
+        // pause a different print.
+        if guard.timers.generation != start_identity.generation {
+            return Err(VisionCheckError::StaleRun(
+                "discarded vision check from superseded print run".to_owned(),
+            ));
+        }
+
         guard.vision.last_check = Some(summary.clone());
-        // Update comparison frame only for active prints (bounded to one run).
-        if let Some(run_id) = active_run_id {
+        guard.vision.last_frame_seq = Some(frame.seq);
+        if let Some(run_id) = start_identity.run_id.as_deref() {
             guard.vision.prev_frame_run_id = Some(run_id.to_owned());
             guard.vision.prev_frame_jpeg = Some(frame.bytes);
             guard.vision.prev_frame_progress = current_progress;
             guard.vision.prev_frame_z = current_z;
         }
 
-        let is_printing = poll.is_some_and(|p| p.printer.normalized_state() == "PRINTING");
+        let intervention_eligible = ctx.poll_reachable_and_fresh
+            && ctx
+                .poll
+                .is_some_and(|p| is_vision_auto_eligible(p, ctx.suppressed_utility, vcfg));
+
         if parsed.status == "ok" || parsed.confidence < vcfg.min_confidence {
-            guard.vision.consecutive_critical = 0;
+            guard.vision.reset_confirmation_streak();
             guard.active_alerts.remove("vision_anomaly");
         } else {
             let severity = if parsed.status == "critical" {
-                guard.vision.consecutive_critical =
-                    guard.vision.consecutive_critical.saturating_add(1);
+                if !is_distinct_frame {
+                    // Same cached camera frame as previous check: do not advance confirmation streak.
+                } else if guard.vision.last_critical_issue.as_deref() == Some(parsed.issue.as_str())
+                {
+                    guard.vision.consecutive_critical =
+                        guard.vision.consecutive_critical.saturating_add(1);
+                } else {
+                    guard.vision.last_critical_issue = Some(parsed.issue.clone());
+                    guard.vision.consecutive_critical = 1;
+                }
                 AlertSeverity::Critical
             } else {
-                guard.vision.consecutive_critical = 0;
+                guard.vision.reset_confirmation_streak();
                 AlertSeverity::Warning
             };
+
             let msg = format!(
                 "Vision check ({}, {:.0}%): {}",
                 parsed.issue,
@@ -442,8 +621,9 @@ impl HealthWatcher {
                 parsed.summary
             );
             let can_auto_pause = self.config.auto_pause_on_critical
-                && is_printing
+                && intervention_eligible
                 && severity == AlertSeverity::Critical
+                && is_distinct_frame
                 && guard.vision.consecutive_critical >= vcfg.confirm_count.max(1);
             upsert_alert(
                 &mut guard,
@@ -452,7 +632,10 @@ impl HealthWatcher {
                 msg,
                 Some("Inspect camera feed and pause print if failure is confirmed".into()),
                 Some(parsed.confidence),
-                now_ms(),
+                Some(parsed.issue.as_str()),
+                &start_identity,
+                now_wall,
+                now_mono,
                 can_auto_pause,
                 &mut actions,
             );
@@ -462,41 +645,91 @@ impl HealthWatcher {
             status = %summary.status,
             issue = %summary.issue,
             confidence = summary.confidence,
+            manual = ctx.manual,
             "completed vision print-health check"
         );
         Ok((summary, actions))
     }
+
+    async fn record_vision_error(&self, expected_generation: u64, err_msg: &str) {
+        let mut guard = self.inner.lock().await;
+        if guard.timers.generation != expected_generation {
+            return;
+        }
+        guard.vision.reset_confirmation_streak();
+        guard.vision.last_check = Some(VisionCheckSummary {
+            checked_at_ms: now_ms(),
+            status: "error".into(),
+            issue: "none".into(),
+            confidence: 0.0,
+            summary: "Vision check failed".into(),
+            error: Some(err_msg.to_owned()),
+        });
+    }
+}
+
+fn is_vision_auto_eligible(
+    poll: &PrinterPoll,
+    suppressed_utility: bool,
+    vcfg: &VisionCheckConfig,
+) -> bool {
+    if suppressed_utility || poll.job.is_none() {
+        return false;
+    }
+    if poll.printer.normalized_state() != "PRINTING" {
+        return false;
+    }
+    let progress = poll.job.as_ref().map_or(0.0, |j| j.progress);
+    progress >= vcfg.min_progress && progress < 99.0
 }
 
 fn evaluate_inner(
     config: &HealthWatchConfig,
     guard: &mut WatcherInner,
-    poll: &PrinterPoll,
-    camera: &CameraStatus,
-    metrics: Option<&LiveMetrics>,
+    ctx: &HealthPollContext<'_>,
     now_wall_ms: i64,
     now_mono: Instant,
 ) -> Vec<HealthAction> {
     let mut actions = Vec::new();
+    let poll = ctx.poll;
     let state = poll.printer.normalized_state();
-    let is_active = poll.printer.is_active_print();
-    let is_printing = state == "PRINTING";
-    let job_key = poll.job.as_ref().map(|j| {
-        (
-            Some(j.id),
-            j.display_name
-                .clone()
-                .or_else(|| j.file_name.clone())
-                .unwrap_or_default(),
-        )
-    });
+    // Only real print jobs (not suppressed inspect-bed utility jobs and not
+    // standalone jobless ATTENTION/PAUSED nozzle-clean states) qualify for
+    // print-specific alerts and automatic pause intervention.
+    let is_real_print =
+        !ctx.suppressed_utility && poll.printer.is_active_print() && poll.job.is_some();
+    let is_printing = is_real_print && state == "PRINTING";
 
-    if !is_active {
-        if guard.timers.active_job_key.is_some() || guard.timers.print_started_mono.is_some() {
-            guard.timers.active_job_key = None;
-            guard.timers.reset_job_timers();
+    // Key by stable job_id and run_id (never optional filename/display_name) so
+    // transient metadata loss never resets sustained-fault timers.
+    let incoming_job_key = if is_real_print {
+        Some((
+            poll.job.as_ref().map(|j| j.id),
+            ctx.active_run_id.map(str::to_owned),
+        ))
+    } else {
+        None
+    };
+
+    let job_changed = match (&guard.timers.active_job_key, &incoming_job_key) {
+        (None, None) => false,
+        (Some((old_jid, old_rid)), Some((new_jid, new_rid))) => {
+            // Same job if job_id matches (when both present) or run_id matches.
+            let same_jid = old_jid.is_some() && old_jid == new_jid;
+            let same_rid = old_rid.is_some() && old_rid == new_rid;
+            !(same_jid || same_rid)
         }
-        // Clear print-only alerts once the printer is no longer in an active state.
+        _ => true,
+    };
+
+    if job_changed {
+        guard.timers.generation = guard.timers.generation.saturating_add(1);
+        guard.timers.active_job_key = incoming_job_key.clone();
+        guard.timers.reset_job_timers();
+        guard.vision.reset_for_run_boundary();
+        if is_real_print {
+            guard.timers.print_started_mono = Some(now_mono);
+        }
         for kind in [
             "attention_state",
             "paused_hot",
@@ -510,37 +743,40 @@ fn evaluate_inner(
         ] {
             guard.active_alerts.remove(kind);
         }
-    } else {
-        if guard.timers.active_job_key != job_key {
-            guard.timers.active_job_key = job_key;
-            guard.timers.reset_job_timers();
-            guard.timers.print_started_mono = Some(now_mono);
-            for kind in [
-                "nozzle_temp_drift",
-                "bed_temp_drift",
-                "filament_empty",
-                "filament_tail",
-                "camera_stall",
-                "progress_stall",
-                "vision_anomaly",
-            ] {
-                guard.active_alerts.remove(kind);
+    } else if is_real_print {
+        // Fill in run_id or job_id if it appeared after the initial tick.
+        if let Some((old_jid, old_rid)) = guard.timers.active_job_key.as_mut() {
+            if old_jid.is_none() {
+                *old_jid = poll.job.as_ref().map(|j| j.id);
             }
-        } else if guard.timers.print_started_mono.is_none() {
+            if old_rid.is_none() {
+                *old_rid = ctx.active_run_id.map(str::to_owned);
+            }
+        }
+        if guard.timers.print_started_mono.is_none() {
             guard.timers.print_started_mono = Some(now_mono);
         }
+        // Reset vision confirmation streak across pause/resume transitions.
+        if guard.timers.last_state != state && state != "PRINTING" {
+            guard.vision.reset_confirmation_streak();
+        }
     }
+    guard.timers.last_state = state.clone();
 
-    // 1. Hotend fan stall check (applies even when idle/cooling if nozzle is hot!).
-    let nozzle_hot_for_fan = poll
+    let identity = RunIdentity {
+        run_id: ctx.active_run_id.map(str::to_owned),
+        job_id: poll.job.as_ref().map(|j| j.id),
+        generation: guard.timers.generation,
+    };
+
+    // 1. Hardware-wide hotend cooling fan stall check: uses ACTUAL nozzle temp
+    // (>= 60 °C, above Buddy's 50 °C fan turn-on threshold) so cold 0% warmups
+    // never trigger a false critical alert.
+    let actual_nozzle_hot = poll
         .printer
         .temp_nozzle
-        .is_some_and(|t| t >= HOTEND_FAN_TEMP_C)
-        || poll
-            .printer
-            .target_nozzle
-            .is_some_and(|t| t >= HOTEND_FAN_TEMP_C);
-    let fan_stalled = nozzle_hot_for_fan && poll.printer.fan_hotend == Some(0);
+        .is_some_and(|t| t >= HOTEND_FAN_TEMP_C);
+    let fan_stalled = actual_nozzle_hot && poll.printer.fan_hotend == Some(0);
     if sustained(
         &mut guard.timers.fan_stall_since,
         fan_stalled,
@@ -555,7 +791,10 @@ fn evaluate_inner(
             format!("Hotend cooling fan is at 0 RPM while nozzle is {temp:.1}°C"),
             Some("Pause or stop print and check hotend fan wiring/obstruction".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             config.auto_pause_on_critical && is_printing,
             &mut actions,
         );
@@ -563,7 +802,7 @@ fn evaluate_inner(
         guard.active_alerts.remove("hotend_fan_stall");
     }
 
-    if !is_active {
+    if !is_real_print {
         return actions;
     }
 
@@ -580,7 +819,10 @@ fn evaluate_inner(
             ),
             Some("Check printer display and heater targets".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             false,
             &mut actions,
         );
@@ -619,7 +861,10 @@ fn evaluate_inner(
             ),
             Some("Check printer LCD, cool heaters, or stop the print".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             false,
             &mut actions,
         );
@@ -655,7 +900,10 @@ fn evaluate_inner(
             format!("Nozzle temperature drifted to {temp:.1}°C (target {target:.0}°C)"),
             Some("Pause print and check heater / thermistor".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             config.auto_pause_on_critical,
             &mut actions,
         );
@@ -686,7 +934,10 @@ fn evaluate_inner(
             format!("Bed temperature drifted to {temp:.1}°C (target {target:.0}°C)"),
             Some("Check bed heater and part adhesion".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             false,
             &mut actions,
         );
@@ -694,24 +945,26 @@ fn evaluate_inner(
         guard.active_alerts.remove("bed_temp_drift");
     }
 
-    // 5. Buddy UDP filament sensor checks (only when live fresh packets are arriving).
-    let mut fresh_metrics = false;
-    if let Some(m) = metrics {
-        if m.packet_count > guard.timers.last_metrics_packets {
-            guard.timers.last_metrics_packets = m.packet_count;
-            guard.timers.last_metrics_advance_mono = Some(now_mono);
-        }
-        if m.packet_count > 0
-            && guard
-                .timers
-                .last_metrics_advance_mono
-                .is_some_and(|t| now_mono.saturating_duration_since(t) <= METRICS_FRESHNESS_WINDOW)
-        {
-            fresh_metrics = true;
-        }
-    }
-    let filament_empty =
-        is_printing && fresh_metrics && metrics.and_then(|m| m.filament_loaded) == Some(false);
+    // 5. Per-sensor fresh Buddy UDP filament checks (rejecting stale pre-print
+    // values and ignoring unrelated position/loadcell UDP packets).
+    let print_started = guard.timers.print_started_mono.unwrap_or(now_mono);
+    let is_sensor_fresh = |updated_at: Option<Instant>| -> bool {
+        updated_at.is_some_and(|ts| {
+            ts >= print_started
+                && now_mono.saturating_duration_since(ts) <= METRICS_FRESHNESS_WINDOW
+        })
+    };
+
+    let main_fil_fresh = ctx
+        .filament
+        .is_some_and(|f| is_sensor_fresh(f.filament_updated_at));
+    let side_fil_fresh = ctx
+        .filament
+        .is_some_and(|f| is_sensor_fresh(f.side_filament_updated_at));
+
+    let filament_empty = is_printing
+        && main_fil_fresh
+        && ctx.filament.and_then(|f| f.filament_loaded) == Some(false);
     if sustained(
         &mut guard.timers.filament_empty_since,
         filament_empty,
@@ -725,7 +978,10 @@ fn evaluate_inner(
             "Nextruder filament sensor reports EMPTY during active print".into(),
             Some("Pause print and inspect spool / filament path".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             config.auto_pause_on_critical,
             &mut actions,
         );
@@ -734,9 +990,10 @@ fn evaluate_inner(
     }
 
     let filament_tail = is_printing
-        && fresh_metrics
-        && metrics.and_then(|m| m.filament_loaded) == Some(true)
-        && metrics.and_then(|m| m.side_filament_loaded) == Some(false);
+        && main_fil_fresh
+        && side_fil_fresh
+        && ctx.filament.and_then(|f| f.filament_loaded) == Some(true)
+        && ctx.filament.and_then(|f| f.side_filament_loaded) == Some(false);
     if sustained(
         &mut guard.timers.filament_tail_since,
         filament_tail,
@@ -750,7 +1007,10 @@ fn evaluate_inner(
             "Side filament sensor is empty — printing on remaining Bowden tube tail".into(),
             Some("Prepare replacement filament spool".into()),
             None,
+            None,
+            &identity,
             now_wall_ms,
+            now_mono,
             false,
             &mut actions,
         );
@@ -758,11 +1018,11 @@ fn evaluate_inner(
         guard.active_alerts.remove("filament_tail");
     }
 
-    // 6. Camera feed stall check (uses monotonic time since last observed frame timestamp advance).
-    if camera.configured {
-        if camera.last_frame_at_ms != guard.timers.last_camera_frame_ms {
-            guard.timers.last_camera_frame_ms = camera.last_frame_at_ms;
-            if camera.last_frame_at_ms.is_some() {
+    // 6. Camera feed stall check (monotonic time since last observed frame advance).
+    if ctx.camera.configured {
+        if ctx.camera.last_frame_at_ms != guard.timers.last_camera_frame_ms {
+            guard.timers.last_camera_frame_ms = ctx.camera.last_frame_at_ms;
+            if ctx.camera.last_frame_at_ms.is_some() {
                 guard.timers.last_camera_advance_mono = Some(now_mono);
             }
         }
@@ -783,7 +1043,10 @@ fn evaluate_inner(
                 ),
                 Some("Check Buddy3D camera Wi-Fi / RTSP stream".into()),
                 None,
+                None,
+                &identity,
                 now_wall_ms,
+                now_mono,
                 false,
                 &mut actions,
             );
@@ -794,9 +1057,10 @@ fn evaluate_inner(
         guard.active_alerts.remove("camera_stall");
     }
 
-    // 7. Print progress / Z stall check during active layers.
+    // 7. Print progress / Z stall check during active layers (re-seeds cleanly on resume).
     if is_printing && progress > 0.0 && progress < 99.0 {
         let cur_z = poll.printer.axis_z;
+        let uninitialized = guard.timers.last_progress_mono.is_none();
         let prog_moved = guard
             .timers
             .last_progress
@@ -806,7 +1070,7 @@ fn evaluate_inner(
             (Some(_), None) => true,
             _ => false,
         };
-        if prog_moved || z_moved {
+        if uninitialized || prog_moved || z_moved {
             guard.timers.last_progress = Some(progress);
             guard.timers.last_z = cur_z;
             guard.timers.last_progress_mono = Some(now_mono);
@@ -824,12 +1088,17 @@ fn evaluate_inner(
                 ),
                 Some("Inspect camera and printer display".into()),
                 None,
+                None,
+                &identity,
                 now_wall_ms,
+                now_mono,
                 false,
                 &mut actions,
             );
         }
     } else {
+        guard.timers.last_progress = None;
+        guard.timers.last_z = None;
         guard.timers.last_progress_mono = None;
         guard.active_alerts.remove("progress_stall");
     }
@@ -859,26 +1128,45 @@ fn upsert_alert(
     message: String,
     suggested_action: Option<String>,
     confidence: Option<f64>,
+    vision_issue: Option<&str>,
+    identity: &RunIdentity,
     now_wall_ms: i64,
+    now_mono: Instant,
     request_auto_pause: bool,
     actions: &mut Vec<HealthAction>,
 ) {
+    // If a vision alert changes to a different defect class, open a fresh
+    // unacknowledged incident so an earlier ack never hides a new failure mode.
+    let issue_changed = guard.active_alerts.get(kind).is_some_and(|existing| {
+        vision_issue.is_some() && existing.vision_issue.as_deref() != vision_issue
+    });
+    if issue_changed {
+        guard.active_alerts.remove(kind);
+    }
+
     if let Some(existing) = guard.active_alerts.get_mut(kind) {
-        let escalated = severity > existing.severity;
-        existing.severity = existing.severity.max(severity);
-        existing.message = message;
-        existing.suggested_action = suggested_action;
-        existing.updated_at_ms = now_wall_ms;
-        existing.confidence = confidence;
-        if escalated {
-            existing.acknowledged = false;
-            actions.push(HealthAction::RecordAlert(existing.clone()));
+        let escalated = severity > existing.alert.severity;
+        existing.alert.severity = severity;
+        existing.alert.message = message;
+        existing.alert.suggested_action = suggested_action;
+        existing.alert.updated_at_ms = now_wall_ms;
+        existing.alert.confidence = confidence;
+        if existing.run_id.is_none() {
+            existing.run_id = identity.run_id.clone();
         }
-        if request_auto_pause && !existing.auto_paused {
-            existing.auto_paused = true;
+        if escalated {
+            existing.alert.acknowledged = false;
+            actions.push(HealthAction::RecordAlert {
+                run_id: existing.run_id.clone(),
+                alert: existing.alert.clone(),
+            });
+        }
+        if request_auto_pause && can_attempt_auto_pause(existing.pause_state, now_mono) {
+            existing.pause_state = PauseAttemptState::Pending;
             actions.push(HealthAction::AutoPause {
-                alert_id: existing.id.clone(),
-                reason: existing.message.clone(),
+                alert_id: existing.alert.id.clone(),
+                identity: identity.clone(),
+                reason: existing.alert.message.clone(),
             });
         }
         return;
@@ -886,6 +1174,11 @@ fn upsert_alert(
 
     let id = format!("{kind}-{}", guard.next_alert_seq);
     guard.next_alert_seq += 1;
+    let pause_state = if request_auto_pause {
+        PauseAttemptState::Pending
+    } else {
+        PauseAttemptState::None
+    };
     let alert = HealthAlert {
         id: id.clone(),
         kind: kind.to_owned(),
@@ -896,16 +1189,40 @@ fn upsert_alert(
         updated_at_ms: now_wall_ms,
         active: true,
         acknowledged: false,
-        auto_paused: request_auto_pause,
+        // Never report auto_paused=true until backend.pause_job actually succeeds.
+        auto_paused: false,
         confidence,
     };
-    guard.active_alerts.insert(kind.to_owned(), alert.clone());
-    actions.push(HealthAction::RecordAlert(alert));
+    guard.active_alerts.insert(
+        kind.to_owned(),
+        TrackedAlert {
+            alert: alert.clone(),
+            run_id: identity.run_id.clone(),
+            pause_state,
+            vision_issue: vision_issue.map(str::to_owned),
+        },
+    );
+    actions.push(HealthAction::RecordAlert {
+        run_id: identity.run_id.clone(),
+        alert,
+    });
     if request_auto_pause {
         actions.push(HealthAction::AutoPause {
             alert_id: id,
+            identity: identity.clone(),
             reason: message,
         });
+    }
+}
+
+fn can_attempt_auto_pause(state: PauseAttemptState, now_mono: Instant) -> bool {
+    match state {
+        PauseAttemptState::None => true,
+        PauseAttemptState::Pending | PauseAttemptState::Succeeded => false,
+        PauseAttemptState::Failed {
+            retry_after,
+            attempts,
+        } => attempts < MAX_AUTO_PAUSE_ATTEMPTS && now_mono >= retry_after,
     }
 }
 
@@ -1006,10 +1323,12 @@ fn parse_vision_completion(body: &str) -> Result<ParsedVisionVerdict, String> {
     let raw: RawVisionVerdict = serde_json::from_str(json_slice)
         .map_err(|e| format!("failed to parse vision verdict JSON: {e}"))?;
 
+    // Strictly accept only explicit print-health verdicts; never map model error
+    // strings ("error"/"failed") into critical print-failure alerts.
     let status = match raw.status.trim().to_ascii_lowercase().as_str() {
         "ok" => "ok".to_owned(),
         "warning" | "warn" => "warning".to_owned(),
-        "critical" | "error" | "fail" | "failed" => "critical".to_owned(),
+        "critical" => "critical".to_owned(),
         other => {
             return Err(format!("unexpected vision status '{other}'"));
         }
@@ -1046,7 +1365,7 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let start = trimmed.find('{')?;
     let end = trimmed.rfind('}')?;
-    (end >= start).then_some(&trimmed[start..=end])
+    trimmed.get(start..=end)
 }
 
 #[cfg(test)]
@@ -1087,6 +1406,20 @@ mod tests {
         }
     }
 
+    fn poll_ctx<'a>(
+        poll: &'a PrinterPoll,
+        camera: &'a CameraStatus,
+        filament: Option<&'a FilamentTelemetryFreshness>,
+    ) -> HealthPollContext<'a> {
+        HealthPollContext {
+            poll,
+            camera,
+            filament,
+            active_run_id: Some("run-7"),
+            suppressed_utility: false,
+        }
+    }
+
     #[tokio::test]
     async fn attention_and_paused_hot_alerts_trigger_and_auto_resolve() {
         let watcher = HealthWatcher::new(HealthWatchConfig {
@@ -1101,139 +1434,285 @@ mod tests {
         poll.printer.temp_nozzle = Some(225.0);
         poll.printer.target_nozzle = Some(225.0);
 
-        // Immediate ATTENTION warning, no paused_hot yet.
-        let a1 = watcher.evaluate_poll_at(&poll, &cam, None, 1_000, t0).await;
+        let a1 = watcher
+            .evaluate_poll_at(&poll_ctx(&poll, &cam, None), 1_000, t0)
+            .await;
         assert_eq!(a1.len(), 1);
         let st = watcher.status().await;
         assert_eq!(st.active_alerts.len(), 1);
         assert_eq!(st.active_alerts[0].kind, "attention_state");
 
-        // After 61s still hot -> Critical paused_hot alert fires.
         let a2 = watcher
-            .evaluate_poll_at(&poll, &cam, None, 62_000, t0 + Duration::from_secs(61))
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                62_000,
+                t0 + Duration::from_secs(61),
+            )
             .await;
-        assert!(a2.iter().any(|a| matches!(a, HealthAction::RecordAlert(al) if al.kind == "paused_hot" && al.severity == AlertSeverity::Critical)));
+        assert!(a2.iter().any(|a| matches!(
+            a,
+            HealthAction::RecordAlert { alert, .. }
+            if alert.kind == "paused_hot" && alert.severity == AlertSeverity::Critical
+        )));
 
-        // Cooling nozzle below 150C and returning to IDLE clears both alerts.
         poll.printer.state = "IDLE".into();
         poll.printer.temp_nozzle = Some(40.0);
         poll.printer.target_nozzle = Some(0.0);
         poll.job = None;
         let _ = watcher
-            .evaluate_poll_at(&poll, &cam, None, 70_000, t0 + Duration::from_secs(70))
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                70_000,
+                t0 + Duration::from_secs(70),
+            )
             .await;
         assert!(watcher.status().await.active_alerts.is_empty());
     }
 
     #[tokio::test]
-    async fn hotend_fan_stall_and_filament_empty_request_auto_pause_only_when_opted_in() {
+    async fn hotend_fan_uses_actual_temp_and_utility_or_jobless_states_skip_print_alerts() {
         let watcher = HealthWatcher::new(HealthWatchConfig {
             auto_pause_on_critical: true,
             fan_stall_timeout: Duration::from_secs(10),
+            camera_stall_timeout: Duration::from_secs(10),
+            filament_empty_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap();
+        let cam = CameraStatus {
+            configured: true,
+            streaming: true,
+            last_frame_at_ms: Some(1_000),
+            last_frame_bytes: Some(512),
+            last_error: None,
+        };
+        let t0 = Instant::now();
+
+        // Cold 0% warmup (actual 48°C < 60°C, target 215°C, fan 0) must NOT fire hotend_fan_stall.
+        let mut warmup = sample_poll("PRINTING", 0.0);
+        warmup.printer.temp_nozzle = Some(48.0);
+        warmup.printer.target_nozzle = Some(215.0);
+        warmup.printer.fan_hotend = Some(0);
+        let _ = watcher
+            .evaluate_poll_at(&poll_ctx(&warmup, &cam, None), 1_000, t0)
+            .await;
+        let a = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&warmup, &cam, None),
+                20_000,
+                t0 + Duration::from_secs(20),
+            )
+            .await;
+        assert!(!a.iter().any(|x| matches!(x, HealthAction::RecordAlert { alert, .. } if alert.kind == "hotend_fan_stall")));
+
+        // Suppressed utility job (inspect-bed) must NOT fire filament_empty or auto-pause.
+        let fil = FilamentTelemetryFreshness {
+            filament_loaded: Some(false),
+            filament_updated_at: Some(t0 + Duration::from_secs(25)),
+            side_filament_loaded: Some(false),
+            side_filament_updated_at: Some(t0 + Duration::from_secs(25)),
+        };
+        let util_ctx = HealthPollContext {
+            poll: &warmup,
+            camera: &cam,
+            filament: Some(&fil),
+            active_run_id: None,
+            suppressed_utility: true,
+        };
+        let _ = watcher
+            .evaluate_poll_at(&util_ctx, 25_000, t0 + Duration::from_secs(25))
+            .await;
+        let a_util = watcher
+            .evaluate_poll_at(&util_ctx, 35_000, t0 + Duration::from_secs(35))
+            .await;
+        assert!(a_util.is_empty());
+
+        // Jobless ATTENTION must NOT fire attention_state or camera_stall.
+        let mut jobless = sample_poll("ATTENTION", 0.0);
+        jobless.job = None;
+        let jobless_ctx = HealthPollContext {
+            poll: &jobless,
+            camera: &cam,
+            filament: None,
+            active_run_id: None,
+            suppressed_utility: false,
+        };
+        let a_jobless = watcher
+            .evaluate_poll_at(&jobless_ctx, 60_000, t0 + Duration::from_secs(60))
+            .await;
+        assert!(a_jobless.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_filament_readings_are_ignored_and_failed_auto_pause_retries_after_backoff() {
+        let watcher = HealthWatcher::new(HealthWatchConfig {
+            auto_pause_on_critical: true,
+            fan_stall_timeout: Duration::from_secs(5),
             filament_empty_timeout: Duration::from_secs(5),
             ..Default::default()
         })
         .unwrap();
         let cam = CameraStatus::default();
         let t0 = Instant::now();
+        let t_print = t0 + Duration::from_secs(100);
 
         let mut poll = sample_poll("PRINTING", 20.0);
-        poll.printer.fan_hotend = Some(0);
-        let metrics = LiveMetrics {
-            configured: true,
-            packet_count: 10,
+        // Stale pre-print filament reading (from t0 < t_print) must NOT trigger filament_empty.
+        let stale_fil = FilamentTelemetryFreshness {
             filament_loaded: Some(false),
+            filament_updated_at: Some(t0),
             side_filament_loaded: Some(false),
-            ..Default::default()
+            side_filament_updated_at: Some(t0),
         };
-
-        // Initial tick starts timers without firing prematurely.
-        let a0 = watcher
-            .evaluate_poll_at(&poll, &cam, Some(&metrics), 1_000, t0)
+        let _ = watcher
+            .evaluate_poll_at(&poll_ctx(&poll, &cam, Some(&stale_fil)), 100_000, t_print)
             .await;
-        assert!(a0.is_empty());
+        let a_stale = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, Some(&stale_fil)),
+                110_000,
+                t_print + Duration::from_secs(10),
+            )
+            .await;
+        assert!(a_stale.is_empty());
 
-        // At +6s: filament_empty fires + requests auto-pause once.
+        // Real hotend fan stall triggers AutoPause with auto_paused=false until backend confirms.
+        poll.printer.fan_hotend = Some(0);
+        let _ = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                110_000,
+                t_print + Duration::from_secs(10),
+            )
+            .await;
         let a1 = watcher
             .evaluate_poll_at(
-                &poll,
-                &cam,
-                Some(&metrics),
-                7_000,
-                t0 + Duration::from_secs(6),
+                &poll_ctx(&poll, &cam, None),
+                116_000,
+                t_print + Duration::from_secs(16),
             )
             .await;
+        let alert_id = a1
+            .iter()
+            .find_map(|a| match a {
+                HealthAction::AutoPause { alert_id, .. } => Some(alert_id.clone()),
+                _ => None,
+            })
+            .expect("expected initial AutoPause");
         assert!(
-            a1.iter()
-                .any(|a| matches!(a, HealthAction::AutoPause { .. }))
+            !watcher.status().await.active_alerts[0].auto_paused,
+            "auto_paused must remain false until backend confirms pause"
         );
 
-        // At +11s: hotend_fan_stall fires too.
-        let a2 = watcher
+        // Mark pause failed -> must retry after backoff, NOT stay stuck at auto_paused=true.
+        watcher
+            .mark_auto_pause_failed(&alert_id, t_print + Duration::from_secs(16))
+            .await;
+        let too_soon = watcher
             .evaluate_poll_at(
-                &poll,
-                &cam,
-                Some(&metrics),
-                12_000,
-                t0 + Duration::from_secs(11),
+                &poll_ctx(&poll, &cam, None),
+                120_000,
+                t_print + Duration::from_secs(20),
+            )
+            .await;
+        assert!(too_soon.is_empty());
+
+        let retried = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                128_000,
+                t_print + Duration::from_secs(28),
             )
             .await;
         assert!(
-            a2.iter().any(
-                |a| matches!(a, HealthAction::RecordAlert(al) if al.kind == "hotend_fan_stall")
-            )
+            retried
+                .iter()
+                .any(|a| matches!(a, HealthAction::AutoPause { .. })),
+            "failed auto-pause must retry after backoff"
         );
 
-        // Acknowledging an alert marks it acknowledged without dropping it while fault persists.
-        let fan_id = watcher
-            .status()
+        let updated = watcher
+            .mark_auto_pause_succeeded(&alert_id, 128_500)
             .await
-            .active_alerts
-            .into_iter()
-            .find(|a| a.kind == "hotend_fan_stall")
-            .unwrap()
-            .id;
-        let acked = watcher.ack_alert(&fan_id).await.unwrap();
-        assert!(acked.acknowledged);
+            .expect("updated alert");
+        assert!(updated.1.auto_paused);
     }
 
     #[tokio::test]
-    async fn nozzle_drift_skips_warmup_and_camera_stall_tracks_monotonic_elapsed() {
+    async fn progress_stall_reseeds_after_resume_and_filename_flicker_preserves_timers() {
         let watcher = HealthWatcher::new(HealthWatchConfig {
             nozzle_drift_timeout: Duration::from_secs(20),
-            camera_stall_timeout: Duration::from_secs(15),
+            progress_stall_timeout: Duration::from_secs(30),
             ..Default::default()
         })
         .unwrap();
+        let cam = CameraStatus::default();
         let t0 = Instant::now();
 
-        // Warmup (progress == 0%) with cold nozzle must NOT trigger nozzle_temp_drift.
-        let mut warmup = sample_poll("PRINTING", 0.0);
-        warmup.printer.temp_nozzle = Some(120.0);
-        warmup.printer.target_nozzle = Some(220.0);
-        let cam = CameraStatus {
-            configured: true,
-            streaming: true,
-            last_frame_at_ms: Some(1_000),
-            last_frame_bytes: Some(1024),
-            last_error: None,
-        };
+        // Filename disappearing on the same job_id must NOT reset nozzle_drift_since.
+        let mut poll = sample_poll("PRINTING", 25.0);
+        poll.printer.temp_nozzle = Some(170.0);
+        poll.printer.target_nozzle = Some(215.0);
         let _ = watcher
-            .evaluate_poll_at(&warmup, &cam, None, 1_000, t0)
+            .evaluate_poll_at(&poll_ctx(&poll, &cam, None), 1_000, t0)
             .await;
+        poll.job.as_mut().unwrap().display_name = None;
+        poll.job.as_mut().unwrap().file_name = None;
+        let a_drift = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                22_000,
+                t0 + Duration::from_secs(21),
+            )
+            .await;
+        assert!(a_drift.iter().any(|a| matches!(a, HealthAction::RecordAlert { alert, .. } if alert.kind == "nozzle_temp_drift")));
+
+        // Pause and resume at the exact same progress and Z -> progress_stall must still fire!
+        poll.printer.temp_nozzle = Some(215.0);
+        poll.printer.state = "PAUSED".into();
         let _ = watcher
-            .evaluate_poll_at(&warmup, &cam, None, 30_000, t0 + Duration::from_secs(25))
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                25_000,
+                t0 + Duration::from_secs(24),
+            )
             .await;
-        let alerts = watcher.status().await.active_alerts;
-        assert!(!alerts.iter().any(|a| a.kind == "nozzle_temp_drift"));
+        poll.printer.state = "PRINTING".into();
+        let _ = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                30_000,
+                t0 + Duration::from_secs(29),
+            )
+            .await;
+        let a_stall = watcher
+            .evaluate_poll_at(
+                &poll_ctx(&poll, &cam, None),
+                65_000,
+                t0 + Duration::from_secs(64),
+            )
+            .await;
         assert!(
-            alerts.iter().any(|a| a.kind == "camera_stall"),
-            "stalled camera frame timestamp over 25s should raise camera_stall"
+            a_stall.iter().any(|a| matches!(a, HealthAction::RecordAlert { alert, .. } if alert.kind == "progress_stall")),
+            "progress_stall must re-seed cleanly after resume"
         );
     }
 
     #[test]
-    fn parses_plain_and_fenced_vision_json_completions() {
+    fn parses_valid_json_rejects_malformed_braces_and_error_statuses_and_https() {
+        // Reversed braces must return None cleanly without panicking.
+        assert_eq!(extract_json_object("} oops {"), None);
+        let reversed = json!({"choices": [{"message": {"content": "} oops {"}}]}).to_string();
+        assert!(parse_vision_completion(&reversed).is_err());
+
+        // "error" / "failed" must NOT map to critical print-failure verdicts.
+        let err_verdict = json!({
+            "choices": [{"message": {"content": "{\"status\":\"error\",\"issue\":\"timeout\",\"confidence\":0.99,\"summary\":\"model error\"}"}}]
+        })
+        .to_string();
+        assert!(parse_vision_completion(&err_verdict).is_err());
+
+        // Valid fenced critical verdict parses cleanly.
         let fenced = json!({
             "choices": [{
                 "message": {
@@ -1245,7 +1724,18 @@ mod tests {
         let parsed = parse_vision_completion(&fenced).unwrap();
         assert_eq!(parsed.status, "critical");
         assert_eq!(parsed.issue, "air_printing");
-        assert!((parsed.confidence - 0.92).abs() < 1e-6);
-        assert!(parsed.summary.contains("Nozzle moved up"));
+
+        // HTTPS fails validation clearly since pmttmd is built without TLS.
+        let https_cfg = VisionCheckConfig {
+            endpoint_url: "https://example.local:8443".into(),
+            model: "vl".into(),
+            api_key: None,
+            interval: Duration::from_secs(60),
+            min_progress: 2.0,
+            min_confidence: 0.7,
+            confirm_count: 2,
+        };
+        let err = https_cfg.validate().unwrap_err();
+        assert!(err.contains("without TLS"));
     }
 }

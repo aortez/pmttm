@@ -348,31 +348,50 @@ impl Review {
         }
 
         let mut raw_alerts = records::<HealthAlert>(dir, "alerts.ndjson", &mut warnings)?;
-        raw_alerts.sort_by_key(|a| a.detected_at_ms);
-        let alert_markers: Vec<VideoMarker> = raw_alerts
-            .into_iter()
-            .map(|alert| {
-                let at_s = alert
-                    .detected_at_ms
-                    .clamp(run.started_at_ms, end)
-                    .saturating_sub(run.started_at_ms) as f64
-                    / 1000.0;
-                let sev = match alert.severity {
-                    AlertSeverity::Critical => "Critical alert",
-                    AlertSeverity::Warning => "Warning alert",
-                    AlertSeverity::Info => "Health note",
-                };
-                let mut text = alert.message;
-                if alert.auto_paused {
-                    text.push_str(" (auto-paused)");
-                }
-                VideoMarker {
-                    at_s,
-                    label: sev.to_owned(),
-                    text,
-                }
-            })
-            .collect();
+        raw_alerts.sort_by_key(|a| (a.updated_at_ms, a.detected_at_ms));
+        let mut alert_markers = Vec::new();
+        let mut last_seen: BTreeMap<String, (AlertSeverity, bool, bool, String)> = BTreeMap::new();
+        for alert in raw_alerts {
+            let sig = (
+                alert.severity,
+                alert.auto_paused,
+                alert.acknowledged,
+                alert.message.clone(),
+            );
+            let prev = last_seen.get(&alert.id);
+            let ack_only = prev.is_some_and(|(sev, paused, ack, msg)| {
+                *sev == alert.severity
+                    && *paused == alert.auto_paused
+                    && *msg == alert.message
+                    && !*ack
+                    && alert.acknowledged
+            });
+            last_seen.insert(alert.id.clone(), sig);
+            // Acknowledgment updates are retained in alerts.ndjson without
+            // adding noisy duplicate timeline markers in the review page.
+            if ack_only {
+                continue;
+            }
+            let event_ms = alert.updated_at_ms.max(alert.detected_at_ms);
+            let at_s = event_ms
+                .clamp(run.started_at_ms, end)
+                .saturating_sub(run.started_at_ms) as f64
+                / 1000.0;
+            let sev = match alert.severity {
+                AlertSeverity::Critical => "Critical alert",
+                AlertSeverity::Warning => "Warning alert",
+                AlertSeverity::Info => "Health note",
+            };
+            let mut text = alert.message;
+            if alert.auto_paused {
+                text.push_str(" (auto-paused)");
+            }
+            alert_markers.push(VideoMarker {
+                at_s,
+                label: sev.to_owned(),
+                text,
+            });
+        }
 
         let content = Content::load(dir, &mut warnings)?;
         Ok(Self {

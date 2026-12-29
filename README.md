@@ -48,11 +48,14 @@ pmttm upload model.bgcode                           # upload only (never auto-st
 pmttm arm --bed-clear && pmttm start <usb-path> --bed-clear
 pmttm runs
 pmttm review --open                                 # open latest offline print review
+pmttm ack <alert-id>                                # acknowledge an active print-health alert
+pmttm check                                         # run on-demand VLM check (--vision-check-url)
 ```
 
 ## Storage & systemd
 
-- Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`).
+- Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`), including `telemetry.ndjson`, `frames/`, optional `video/segment_NNN.mp4` (`video.ndjson`), and health alerts in `alerts.ndjson` (rendered as timeline markers in `pmttm-review.html`).
+- Print-health alerts are notification-only by default; `--auto-pause-on-critical` opts into pausing (never cancelling) on sustained critical telemetry faults or 2 consecutive distinct-frame critical VLM verdicts. Acknowledging an alert dismisses notifications without disabling opt-in auto-pause.
 - `pmttm-desktop` persists preferences (default Playtime profile, daemon URL, and startup toggles) in `$XDG_CONFIG_HOME/pmttm/desktop.json` (or `~/.config/pmttm/desktop.json`), editable via **Settings** or overridden per launch with CLI flags.
 - User service template: [systemd/pmttmd.service](systemd/pmttmd.service). Put `PMTTM_PRINTER_URL` and optional `PMTTM_CAMERA_RTSP` / `PMTTM_METRICS_BIND` in `~/.config/pmttm/env`, then manage with `systemctl --user status pmttmd.service`.
 

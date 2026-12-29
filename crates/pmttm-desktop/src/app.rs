@@ -262,6 +262,10 @@ impl PmttmApp {
         self.status = Some(status);
     }
 
+    pub fn set_action_banner_for_test(&mut self, ok: bool, message: String) {
+        self.action_banner = Some((ok, message));
+    }
+
     pub fn set_runs_for_test(&mut self, runs: Vec<RunMetadata>) {
         self.selected_run_id = runs.first().map(|r| r.id.clone());
         self.selected_run = runs.first().cloned().map(|run| RunDetailResponse {
@@ -506,7 +510,13 @@ impl PmttmApp {
                         vec2(ui.available_width(), ui.spacing().interact_size.y),
                         Layout::right_to_left(Align::Center),
                         |ui| {
-                            if ui.small_button("Acknowledge").clicked() {
+                            if ui
+                                .small_button("Acknowledge")
+                                .on_hover_text(
+                                    "Dismiss this notification banner (does not disable opt-in auto-pause)",
+                                )
+                                .clicked()
+                            {
                                 self.send_cmd(UiCommand::AckAlert(alert.id.clone()));
                             }
                             if ui
@@ -553,12 +563,20 @@ impl PmttmApp {
             ui.add_space(4.0);
             let col = if ok { EMERALD } else { ROSE };
             let mut dismiss = false;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&msg).size(11.5).color(col));
-                if ui.small_button("×").clicked() {
-                    dismiss = true;
-                }
-            });
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), ui.spacing().interact_size.y),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if ui.small_button("×").clicked() {
+                        dismiss = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&msg).size(11.5).color(col)).truncate(),
+                        );
+                    });
+                },
+            );
             if dismiss {
                 self.action_banner = None;
             }

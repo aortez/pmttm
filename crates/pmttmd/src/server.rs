@@ -26,12 +26,18 @@ use tracing::warn;
 
 use crate::backend::{BackendError, PrinterBackend, PrinterPoll};
 use crate::camera::{CameraHub, now_ms};
-use crate::health::{HealthAction, HealthWatchConfig, HealthWatcher};
+use crate::health::{
+    HealthAction, HealthPollContext, HealthWatchConfig, HealthWatcher, VisionCheckContext,
+    VisionCheckError,
+};
 use crate::metrics::MetricsHub;
 use crate::recorder::{INSPECT_BED_FILENAME, RunRecorder};
 
 const BED_CLEAR_TTL_MS: i64 = 15 * 60 * 1000;
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum age of the latest successful printer poll considered fresh enough
+/// for automated vision intervention.
+const FRESH_POLL_MAX_AGE_MS: i64 = 15_000;
 
 pub struct AppState {
     pub backend: Arc<dyn PrinterBackend>,
@@ -50,6 +56,7 @@ pub struct CachedPoll {
     pub reachable: bool,
     pub last_error: Option<String>,
     pub poll: Option<PrinterPoll>,
+    pub suppressed_utility: bool,
 }
 
 impl AppState {
@@ -105,24 +112,28 @@ impl AppState {
         let now = now_ms();
         match self.backend.poll().await {
             Ok(poll) => {
-                self.recorder.on_poll(&poll, &self.camera).await;
+                let rec_state = self.recorder.on_poll(&poll, &self.camera).await;
                 let cam_status = self.camera.status().await;
-                let metrics = self.metrics.snapshot();
+                let filament = self.metrics.filament_freshness();
                 let actions = self
                     .health
-                    .evaluate_poll(&poll, &cam_status, metrics.as_ref())
+                    .evaluate_poll(&HealthPollContext {
+                        poll: &poll,
+                        camera: &cam_status,
+                        filament: filament.as_ref(),
+                        active_run_id: rec_state.active_run_id.as_deref(),
+                        suppressed_utility: rec_state.suppressed_utility,
+                    })
                     .await;
-                if !poll.printer.is_active_print() {
-                    self.health.clear_vision_run_state().await;
-                }
                 {
                     let mut guard = self.latest.write().await;
                     guard.timestamp_ms = now;
                     guard.reachable = true;
                     guard.last_error = None;
                     guard.poll = Some(poll.clone());
+                    guard.suppressed_utility = rec_state.suppressed_utility;
                 }
-                self.apply_health_actions(actions, Some(&poll)).await;
+                self.apply_health_actions(actions).await;
                 Ok(poll)
             }
             Err(err) => {
@@ -136,14 +147,10 @@ impl AppState {
         }
     }
 
-    pub async fn apply_health_actions(
-        self: &Arc<Self>,
-        actions: Vec<HealthAction>,
-        poll: Option<&PrinterPoll>,
-    ) {
+    pub async fn apply_health_actions(self: &Arc<Self>, actions: Vec<HealthAction>) {
         for action in actions {
             match action {
-                HealthAction::RecordAlert(alert) => {
+                HealthAction::RecordAlert { run_id, alert } => {
                     warn!(
                         alert_id = %alert.id,
                         kind = %alert.kind,
@@ -151,46 +158,89 @@ impl AppState {
                         message = %alert.message,
                         "print health alert raised"
                     );
-                    self.recorder.record_alert(&alert).await;
+                    self.recorder
+                        .record_alert_for_run(run_id.as_deref(), &alert)
+                        .await;
                 }
-                HealthAction::AutoPause { alert_id, reason } => {
-                    let job_id = poll
+                HealthAction::AutoPause {
+                    alert_id,
+                    identity,
+                    reason,
+                } => {
+                    // Re-verify live generation, reachability, freshness, utility
+                    // exclusion, active run ID, and job ID before touching the printer.
+                    let gen_matches = self.health.current_generation().await == identity.generation;
+                    let cached = self.latest.read().await.clone();
+                    let poll_fresh = cached.reachable
+                        && now_ms().saturating_sub(cached.timestamp_ms) <= FRESH_POLL_MAX_AGE_MS
+                        && !cached.suppressed_utility;
+                    let live_job_id = cached
+                        .poll
+                        .as_ref()
                         .filter(|p| p.printer.normalized_state() == "PRINTING")
                         .and_then(|p| p.job.as_ref().map(|j| j.id));
-                    if let Some(job_id) = job_id {
-                        match self.backend.pause_job(job_id).await {
-                            Ok(()) => {
-                                warn!(
-                                    job_id,
-                                    alert_id = %alert_id,
-                                    reason = %reason,
-                                    "auto-paused active print on critical health alert"
-                                );
-                                if let Some(rec) = self.recorder.active_summary().await {
-                                    let _ = self
-                                        .recorder
-                                        .add_note(
-                                            &rec.run_id,
-                                            AddNoteRequest {
-                                                author: Some("pmttm-health".into()),
-                                                text: format!(
-                                                    "Auto-paused print ({alert_id}): {reason}"
-                                                ),
-                                                outcome: None,
-                                                rating: None,
-                                            },
-                                        )
-                                        .await;
-                                }
+                    let job_matches = identity.job_id.is_some() && live_job_id == identity.job_id;
+                    let active_run_id = self.recorder.active_summary().await.map(|r| r.run_id);
+                    let run_matches = match (&identity.run_id, &active_run_id) {
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+
+                    if !(gen_matches && poll_fresh && job_matches && run_matches) {
+                        self.health
+                            .mark_auto_pause_failed(&alert_id, Instant::now())
+                            .await;
+                        continue;
+                    }
+
+                    let job_id = live_job_id.expect("verified job_id");
+                    match self.backend.pause_job(job_id).await {
+                        Ok(()) => {
+                            warn!(
+                                job_id,
+                                alert_id = %alert_id,
+                                reason = %reason,
+                                "auto-paused active print on critical health alert"
+                            );
+                            if let Some((run_id, updated)) = self
+                                .health
+                                .mark_auto_pause_succeeded(&alert_id, now_ms())
+                                .await
+                            {
+                                self.recorder
+                                    .record_alert_for_run(run_id.as_deref(), &updated)
+                                    .await;
                             }
-                            Err(err) => {
-                                warn!(
-                                    job_id,
-                                    alert_id = %alert_id,
-                                    error = %err,
-                                    "auto-pause on critical health alert failed"
-                                );
+                            if let Some(run_id) = active_run_id.as_deref() {
+                                let _ = self
+                                    .recorder
+                                    .add_note(
+                                        run_id,
+                                        AddNoteRequest {
+                                            author: Some("pmttm-health".into()),
+                                            text: format!(
+                                                "Auto-paused print ({alert_id}): {reason}"
+                                            ),
+                                            outcome: None,
+                                            rating: None,
+                                        },
+                                    )
+                                    .await;
                             }
+                            // Reconcile cached printer state with a fresh poll.
+                            let _ = Box::pin(self.refresh_poll()).await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                job_id,
+                                alert_id = %alert_id,
+                                error = %err,
+                                "auto-pause on critical health alert failed; will retry after backoff"
+                            );
+                            self.health
+                                .mark_auto_pause_failed(&alert_id, Instant::now())
+                                .await;
                         }
                     }
                 }
@@ -215,11 +265,16 @@ impl AppState {
                         if *shutdown_rx.borrow() {
                             break;
                         }
-                        let poll = self.latest.read().await.poll.clone();
-                        let Some(poll) = poll else { continue };
+                        let cached = self.latest.read().await.clone();
+                        let fresh = cached.reachable
+                            && now_ms().saturating_sub(cached.timestamp_ms) <= FRESH_POLL_MAX_AGE_MS;
+                        if !fresh || cached.suppressed_utility {
+                            continue;
+                        }
+                        let Some(poll) = cached.poll else { continue };
                         if !self
                             .health
-                            .should_run_periodic_vision(&poll, Instant::now())
+                            .should_run_periodic_vision(&poll, cached.suppressed_utility, Instant::now())
                             .await
                         {
                             continue;
@@ -229,18 +284,22 @@ impl AppState {
                             .active_summary()
                             .await
                             .map(|r| r.run_id);
+                        let vctx = VisionCheckContext {
+                            poll: Some(&poll),
+                            poll_reachable_and_fresh: fresh,
+                            active_run_id: run_id.as_deref(),
+                            suppressed_utility: cached.suppressed_utility,
+                            manual: false,
+                        };
                         let res = tokio::select! {
                             _ = shutdown_rx.changed() => break,
-                            out = self.health.run_vision_check(
-                                &self.camera,
-                                Some(&poll),
-                                run_id.as_deref(),
-                            ) => out,
+                            out = self.health.run_vision_check(&self.camera, &vctx) => out,
                         };
                         match res {
                             Ok((_summary, actions)) => {
-                                self.apply_health_actions(actions, Some(&poll)).await;
+                                self.apply_health_actions(actions).await;
                             }
+                            Err(VisionCheckError::Busy(_) | VisionCheckError::StaleRun(_)) => {}
                             Err(err) => {
                                 warn!(error = %err, "periodic vision health check failed");
                             }
@@ -933,11 +992,17 @@ async fn post_run_note(
 
 async fn post_ack_alert(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.health.ack_alert(&id).await {
-        Ok(alert) => Json(ActionResponse {
-            ok: true,
-            message: format!("acknowledged alert {}", alert.id),
-        })
-        .into_response(),
+        Ok((run_id, alert)) => {
+            state
+                .recorder
+                .record_alert_for_run(run_id.as_deref(), &alert)
+                .await;
+            Json(ActionResponse {
+                ok: true,
+                message: format!("acknowledged alert {}", alert.id),
+            })
+            .into_response()
+        }
         Err(msg) => api_error(StatusCode::NOT_FOUND, msg),
     }
 }
@@ -949,17 +1014,26 @@ async fn post_health_check(State(state): State<Arc<AppState>>) -> Response {
             "vision health check is not configured (set --vision-check-url and --vision-check-model)",
         );
     }
-    let poll = state.latest.read().await.poll.clone();
+    let cached = state.latest.read().await.clone();
+    let fresh =
+        cached.reachable && now_ms().saturating_sub(cached.timestamp_ms) <= FRESH_POLL_MAX_AGE_MS;
     let run_id = state.recorder.active_summary().await.map(|r| r.run_id);
-    match state
-        .health
-        .run_vision_check(&state.camera, poll.as_ref(), run_id.as_deref())
-        .await
-    {
+    let vctx = VisionCheckContext {
+        poll: cached.poll.as_ref(),
+        poll_reachable_and_fresh: fresh,
+        active_run_id: run_id.as_deref(),
+        suppressed_utility: cached.suppressed_utility,
+        manual: true,
+    };
+    match state.health.run_vision_check(&state.camera, &vctx).await {
         Ok((summary, actions)) => {
-            state.apply_health_actions(actions, poll.as_ref()).await;
+            state.apply_health_actions(actions).await;
             Json(summary).into_response()
         }
-        Err(msg) => api_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+        Err(VisionCheckError::NotConfigured(msg)) => api_error(StatusCode::BAD_REQUEST, msg),
+        Err(VisionCheckError::Busy(msg) | VisionCheckError::StaleRun(msg)) => {
+            api_error(StatusCode::CONFLICT, msg)
+        }
+        Err(VisionCheckError::Unavailable(msg)) => api_error(StatusCode::SERVICE_UNAVAILABLE, msg),
     }
 }

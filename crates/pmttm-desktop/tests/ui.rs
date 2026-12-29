@@ -414,4 +414,21 @@ fn health_alerts_render_pill_and_banner_without_breaking_layout() {
     harness.run();
     assert!(harness.query_by_label("1 ALERT").is_none());
     assert!(harness.query_by_label("Acknowledge").is_none());
+
+    // Long vision check result in the action banner must truncate without pushing × off-screen.
+    let long_summary = format!(
+        "Vision check: ok (none, 98%) — {}",
+        "clean layers with smooth perimeters and good first-layer adhesion ".repeat(12)
+    );
+    harness
+        .state_mut()
+        .set_action_banner_for_test(true, long_summary);
+    for width in [1440.0, 920.0] {
+        harness.set_size(vec2(width, 720.0)).run();
+        let close = harness.get_by_label("×").rect();
+        assert!(
+            close.right() <= width,
+            "dismiss button overflowed {width}: {close:?}"
+        );
+    }
 }
