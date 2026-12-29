@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 /// Minimal valid 1x1 gray JPEG used in `--mock` mode so downstream JPEG/ffmpeg
 /// pipelines receive genuine JPEG payloads without extra imaging dependencies.
-const MOCK_JPEG: &[u8] = &[
+pub(crate) const MOCK_JPEG: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
     0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
     0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
@@ -89,8 +89,16 @@ impl CameraHub {
         self.wake.notify_one();
     }
 
+    pub fn is_configured(&self) -> bool {
+        !matches!(self.source, CameraSource::Disabled)
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.streaming.load(Ordering::SeqCst)
+    }
+
+    pub async fn latest_frame(&self) -> Option<FrameData> {
+        self.latest.read().await.clone()
     }
 
     pub async fn status(&self) -> CameraStatus {
@@ -170,6 +178,11 @@ impl CameraHub {
         *self.latest.write().await = Some(frame.clone());
         *self.last_error.write().await = None;
         let _ = self.tx.send(frame);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn publish_for_test(&self, bytes: Bytes) {
+        self.publish(bytes).await;
     }
 
     async fn run_worker(self: Arc<Self>) {

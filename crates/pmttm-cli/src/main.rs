@@ -253,9 +253,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 if let Some(rec) = &s.recording {
+                    let video = if rec.video_recording {
+                        format!(", video=on (segments={})", rec.video_segments)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "Record:  {} (frames={}, samples={})",
-                        rec.run_id, rec.frame_count, rec.sample_count
+                        "Record:  {} (frames={}, samples={}{})",
+                        rec.run_id, rec.frame_count, rec.sample_count, video
                     );
                 }
                 println!(
@@ -423,9 +428,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     r.duration_s.unwrap_or(0)
                 );
                 println!(
-                    "Media:     {} frames  timelapse_ready={}",
-                    r.frame_count, r.timelapse_ready
+                    "Media:     {} frames  timelapse_ready={}  video_segments={}",
+                    r.frame_count, r.timelapse_ready, r.video_segments
                 );
+                for seg in &detail.video_segments {
+                    println!(
+                        "Video:     {} ({:.1}s, {} fps, {} frames, reason={})",
+                        seg.path, seg.duration_s, seg.fps, seg.frame_count, seg.end_reason
+                    );
+                }
                 if let Some(rating) = r.rating {
                     println!("Rating:    {rating}/5");
                 }

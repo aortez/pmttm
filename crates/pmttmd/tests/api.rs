@@ -499,3 +499,112 @@ async fn inspect_bed_requires_arming_and_does_not_create_recorded_run() {
     }
     assert!(client.list_runs().await.expect("runs").runs.is_empty());
 }
+
+#[tokio::test]
+async fn recorded_print_with_video_records_segments_and_serves_http_and_review() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(35.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::with_video(
+        tmp.path(),
+        pmttmd::video::VideoRecordConfig {
+            enabled: true,
+            fps: 5,
+            stall_timeout: Duration::from_secs(3),
+        },
+    )
+    .expect("recorder with video");
+    let state = AppState::new(backend, camera, recorder);
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let app = router(Arc::clone(&state));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = PmttmClient::new(&base_url).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start print");
+
+    let active = client.status().await.expect("active status");
+    assert!(
+        active
+            .recording
+            .as_ref()
+            .is_some_and(|rec| rec.video_recording)
+    );
+
+    // Let the mock camera emit frames across ~1.2s while the print progresses to completion.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state.refresh_poll().await.expect("poll");
+    }
+
+    let runs = client.list_runs().await.expect("runs").runs;
+    assert_eq!(runs.len(), 1);
+    let run_id = runs[0].id.clone();
+
+    // Wait for background video finalization + review rebuild.
+    let mut detail = client.get_run(&run_id).await.expect("detail");
+    for _ in 0..60 {
+        if detail.run.video_ready && !detail.video_segments.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        detail = client.get_run(&run_id).await.expect("detail");
+    }
+
+    assert!(detail.run.video_ready, "expected video_ready=true");
+    assert_eq!(detail.run.video_segments, 1);
+    assert_eq!(detail.video_segments.len(), 1);
+    assert_eq!(detail.video_segments[0].path, "video/segment_001.mp4");
+    assert_eq!(detail.video_segments[0].end_reason, "print_ended");
+
+    // Verify HTTP video segment streaming endpoint returns valid MP4 bytes.
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!(
+            "{base_url}/api/v1/runs/{run_id}/video/segment_001.mp4"
+        ))
+        .send()
+        .await
+        .expect("GET video segment");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    let bytes = resp.bytes().await.expect("video bytes");
+    assert!(bytes.len() > 256, "MP4 body should be non-empty");
+
+    // Path traversal / hidden temp file rejection.
+    let bad = http
+        .get(format!(
+            "{base_url}/api/v1/runs/{run_id}/video/.segment_001.tmp.mp4"
+        ))
+        .send()
+        .await
+        .expect("GET hidden segment");
+    assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+
+    // Offline review includes the recorded video segment.
+    let run_dir = tmp.path().join("runs").join(&run_id);
+    wait_for_review(&run_dir, "video/segment_001.mp4").await;
+}

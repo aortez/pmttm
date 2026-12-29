@@ -11,6 +11,7 @@ use pmttmd::camera::{CameraHub, CameraSource};
 use pmttmd::metrics::MetricsHub;
 use pmttmd::recorder::RunRecorder;
 use pmttmd::server::{AppState, router};
+use pmttmd::video::VideoRecordConfig;
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -60,6 +61,18 @@ struct Args {
     #[arg(long, env = "PMTTM_METRICS_BIND")]
     metrics_bind: Option<SocketAddr>,
 
+    /// Opt-in: record stall-resilient normal-speed MP4 video segments during prints.
+    #[arg(long, env = "PMTTM_RECORD_VIDEO", default_value_t = false)]
+    record_video: bool,
+
+    /// Target frame rate for recorded normal-speed video segments (1..=15).
+    #[arg(long, env = "PMTTM_RECORD_VIDEO_FPS", default_value_t = 5)]
+    record_video_fps: u32,
+
+    /// Seconds without a fresh camera frame before closing a video segment cleanly on stall.
+    #[arg(long, env = "PMTTM_RECORD_VIDEO_STALL_SECS", default_value_t = 5)]
+    record_video_stall_secs: u64,
+
     /// Run against an in-memory simulated printer & mock camera (no hardware required).
     #[arg(long)]
     mock: bool,
@@ -80,7 +93,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    let recorder = RunRecorder::new(&data_dir)?;
+    let video_config = VideoRecordConfig {
+        enabled: args.record_video,
+        fps: args.record_video_fps,
+        stall_timeout: Duration::from_secs(args.record_video_stall_secs.max(1)),
+    };
+    let recorder = RunRecorder::with_video(&data_dir, video_config)?;
 
     let (backend, camera_source): (Arc<dyn PrinterBackend>, CameraSource) = if args.mock {
         let cam = if args.no_camera {
@@ -145,9 +163,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "pmttmd listening"
     );
 
+    let recorder_for_shutdown = Arc::clone(&state.recorder);
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    recorder_for_shutdown.shutdown().await;
     Ok(())
 }
 

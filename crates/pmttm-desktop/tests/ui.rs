@@ -85,6 +85,8 @@ fn print_controls_and_telemetry_stay_separate_when_resizing() {
         started_at_ms: status.timestamp_ms,
         frame_count: 12345,
         sample_count: 0,
+        video_recording: false,
+        video_segments: 0,
     });
     let mut harness = workbench(status);
     for width in [1440.0, 1059.0, 920.0, 1600.0] {
@@ -207,6 +209,8 @@ fn desktop_workbench_renders_live_and_runs_tabs_with_chat_dock() {
         frame_count: 18,
         sample_count: 240,
         timelapse_ready: true,
+        video_ready: false,
+        video_segments: 0,
         rating: Some(5),
         notes: Vec::new(),
     }]);

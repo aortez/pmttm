@@ -128,6 +128,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/runs/{id}/telemetry", get(get_run_telemetry))
         .route("/api/v1/runs/{id}/frames/{frame}", get(get_run_frame))
         .route("/api/v1/runs/{id}/timelapse.mp4", get(get_run_timelapse))
+        .route("/api/v1/runs/{id}/video/{segment}", get(get_run_video))
         .route("/api/v1/runs/{id}/notes", post(post_run_note))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -587,6 +588,53 @@ async fn get_run_timelapse(State(state): State<Arc<AppState>>, Path(id): Path<St
         Ok(bytes) => ([(header::CONTENT_TYPE, "video/mp4")], bytes).into_response(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_run_video(
+    State(state): State<Arc<AppState>>,
+    Path((id, segment)): Path<(String, String)>,
+) -> Response {
+    let path = match state.recorder.video_segment_path(&id, &segment) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::NOT_FOUND, msg),
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let file_len = file.metadata().await.ok().map(|m| m.len());
+    let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "video/mp4".parse().unwrap());
+    if let Some(len) = file_len
+        && let Ok(val) = len.to_string().parse()
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    (headers, Body::from_stream(ReceiverStream::new(stream_rx))).into_response()
 }
 
 async fn post_run_note(

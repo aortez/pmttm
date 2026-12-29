@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use crate::backend::PrinterPoll;
 use crate::camera::{CameraHub, FrameData, now_ms};
+use crate::video::{VideoRecordConfig, VideoSession, load_video_segments};
 
 const TELEMETRY_INTERVAL_MS: i64 = 5_000;
 const HEARTBEAT_FRAME_INTERVAL_MS: i64 = 60_000;
@@ -41,6 +42,7 @@ struct ActiveRun {
     max_layer_z: Option<f64>,
     last_captured_layer_z: Option<f64>,
     last_meta_flush_ms: i64,
+    video_session: Option<VideoSession>,
 }
 
 pub const INSPECT_BED_FILENAME: &str = "pmttm_inspect_bed.gcode";
@@ -52,16 +54,25 @@ struct UtilitySuppression {
 
 pub struct RunRecorder {
     runs_dir: PathBuf,
+    video_config: VideoRecordConfig,
     active: Mutex<Option<ActiveRun>>,
     utility_suppression: Mutex<Option<UtilitySuppression>>,
 }
 
 impl RunRecorder {
     pub fn new(data_dir: &Path) -> std::io::Result<Arc<Self>> {
+        Self::with_video(data_dir, VideoRecordConfig::default())
+    }
+
+    pub fn with_video(
+        data_dir: &Path,
+        video_config: VideoRecordConfig,
+    ) -> std::io::Result<Arc<Self>> {
         let runs_dir = data_dir.join("runs");
         fs::create_dir_all(&runs_dir)?;
         let recorder = Arc::new(Self {
             runs_dir,
+            video_config,
             active: Mutex::new(None),
             utility_suppression: Mutex::new(None),
         });
@@ -142,9 +153,40 @@ impl RunRecorder {
                 if let Some(end) = meta.ended_at_ms {
                     meta.duration_s = Some(((end - meta.started_at_ms).max(0) / 1000) as u64);
                 }
+                let segments = load_video_segments(&entry.path());
+                if !segments.is_empty() {
+                    meta.video_ready = true;
+                    meta.video_segments = segments.len() as u32;
+                }
                 let _ = write_json_atomic(&meta_path, &meta);
             }
         }
+    }
+
+    /// Gracefully flush any in-progress video segment and close an active run
+    /// when `pmttmd` is shutting down.
+    pub async fn shutdown(&self) {
+        let active = {
+            let mut guard = self.active.lock().await;
+            guard.take()
+        };
+        let Some(mut run) = active else {
+            return;
+        };
+        let segments = match run.video_session.take() {
+            Some(session) => session.finish().await,
+            None => Vec::new(),
+        };
+        let now = now_ms();
+        run.meta.outcome = RunOutcome::Unknown;
+        run.meta.ended_at_ms = Some(now);
+        run.meta.duration_s = Some(((now - run.meta.started_at_ms).max(0) / 1000) as u64);
+        if !segments.is_empty() {
+            run.meta.video_ready = true;
+            run.meta.video_segments = segments.len() as u32;
+        }
+        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+        refresh_review(run.dir);
     }
 
     pub async fn active_summary(&self) -> Option<ActiveRecording> {
@@ -154,6 +196,11 @@ impl RunRecorder {
             started_at_ms: r.meta.started_at_ms,
             frame_count: r.meta.frame_count,
             sample_count: r.meta.sample_count,
+            video_recording: r.video_session.is_some(),
+            video_segments: r
+                .video_session
+                .as_ref()
+                .map_or(0, VideoSession::completed_segment_count),
         })
     }
 
@@ -179,7 +226,7 @@ impl RunRecorder {
             }
         }
 
-        let mut to_finalize: Option<(RunMetadata, PathBuf)> = None;
+        let mut to_finalize: Option<(RunMetadata, PathBuf, Option<VideoSession>)> = None;
         let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
 
         {
@@ -203,15 +250,22 @@ impl RunRecorder {
                 let _ = append_telemetry(&old.dir, &telemetry_point(now, poll));
                 old.meta.sample_count += 1;
                 let _ = write_json_atomic(&old.dir.join("run.json"), &old.meta);
-                to_finalize = Some((old.meta, old.dir));
+                to_finalize = Some((old.meta, old.dir, old.video_session.take()));
             }
 
             if is_active {
                 if guard.is_none() && can_start_run {
                     match create_run(&self.runs_dir, now, poll) {
-                        Ok(new_run) => {
+                        Ok(mut new_run) => {
                             info!(run_id = %new_run.meta.id, file = %new_run.meta.display_name, "started recording print run");
                             camera.set_recording_active(true);
+                            if self.video_config.enabled && camera.is_configured() {
+                                new_run.video_session = Some(VideoSession::start(
+                                    new_run.dir.clone(),
+                                    Arc::clone(camera),
+                                    self.video_config,
+                                ));
+                            }
                             need_frame_capture =
                                 Some((new_run.dir.clone(), 1, new_run.max_layer_z));
                             *guard = Some(new_run);
@@ -361,7 +415,7 @@ impl RunRecorder {
             }
         }
 
-        if let Some((mut meta, dir)) = to_finalize {
+        if let Some((mut meta, dir, video_session)) = to_finalize {
             // Best-effort final snapshot of the finished bed.
             if let Ok(frame) = camera.snapshot(Duration::from_secs(3)).await {
                 let idx = meta.frame_count + 1;
@@ -378,6 +432,19 @@ impl RunRecorder {
             );
             let recorder = Arc::clone(self);
             tokio::spawn(async move {
+                if let Some(session) = video_session {
+                    let segments = session.finish().await;
+                    if !segments.is_empty() {
+                        let count = segments.len() as u32;
+                        recorder
+                            .update_media(&dir, |m| {
+                                m.video_ready = true;
+                                m.video_segments = count;
+                            })
+                            .await;
+                        info!(run_id = %meta.id, segments = count, "finalized run video segments");
+                    }
+                }
                 if meta.frame_count >= 2 && stitch_timelapse(&dir).await {
                     recorder
                         .update_media(&dir, |m| m.timelapse_ready = true)
@@ -437,7 +504,12 @@ impl RunRecorder {
             }
         }
         frames.sort();
-        Ok(RunDetailResponse { run, frames })
+        let video_segments = load_video_segments(&dir);
+        Ok(RunDetailResponse {
+            run,
+            frames,
+            video_segments,
+        })
     }
 
     pub fn get_telemetry(&self, run_id: &str) -> Result<Vec<TelemetryPoint>, String> {
@@ -471,6 +543,21 @@ impl RunRecorder {
             Ok(path)
         } else {
             Err(format!("timelapse not ready for run '{run_id}'"))
+        }
+    }
+
+    pub fn video_segment_path(&self, run_id: &str, segment_name: &str) -> Result<PathBuf, String> {
+        validate_safe_name(segment_name)?;
+        if !segment_name.ends_with(".mp4") || segment_name.starts_with('.') {
+            return Err(format!("invalid video segment '{segment_name}'"));
+        }
+        let path = self.run_dir(run_id)?.join("video").join(segment_name);
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "video segment '{segment_name}' not found for run '{run_id}'"
+            ))
         }
     }
 
@@ -619,6 +706,8 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         frame_count: 0,
         sample_count: 0,
         timelapse_ready: false,
+        video_ready: false,
+        video_segments: 0,
         rating: None,
         notes: Vec::new(),
     };
@@ -636,6 +725,7 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         max_layer_z: initial_layer_z,
         last_captured_layer_z: None,
         last_meta_flush_ms: now,
+        video_session: None,
     };
     if append_telemetry(&run.dir, &telemetry_point(now, poll)).is_ok() {
         run.meta.sample_count = 1;

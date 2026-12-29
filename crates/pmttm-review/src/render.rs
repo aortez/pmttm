@@ -76,6 +76,7 @@ fn embed(out: &mut impl Write, dir: &Path, review: &Review) -> io::Result<()> {
         .iter()
         .map(|f| f.path.as_str())
         .chain(review.timelapse_fps.map(|_| "timelapse.mp4"))
+        .chain(review.videos.iter().map(|v| v.path.as_str()))
         .chain(review.content.media());
     let mut index = BTreeMap::new();
     for name in files {
