@@ -1034,7 +1034,7 @@ fn terminate_process_group(child: &mut Child) {
     {
         let pgid = child.id();
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pgid}")])
+            .args(["-s", "KILL", "--", &format!("-{pgid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

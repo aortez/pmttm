@@ -21,7 +21,7 @@ use pmttm_core::{
     RunDetailResponse, RunMetadata, SafetyUpdateRequest, SliceRequest, StartPrintRequest,
     StatusResponse, TelemetryPoint, is_3mf_with_slicer_config, slice_model_with_cancel,
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 static SLICE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -109,12 +109,13 @@ struct SharedSlots {
     last_ui_paint_ms: AtomicI64,
     camera_visible: AtomicBool,
     shutdown: Arc<AtomicBool>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     slice_inflight: Arc<AtomicBool>,
 }
 
 impl SharedSlots {
     fn new(now: i64) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             latest_live_frame: Mutex::new(None),
             latest_status: Mutex::new(None),
@@ -122,9 +123,13 @@ impl SharedSlots {
             last_ui_paint_ms: AtomicI64::new(now),
             camera_visible: AtomicBool::new(true),
             shutdown: Arc::new(AtomicBool::new(false)),
-            shutdown_notify: Arc::new(Notify::new()),
+            shutdown_tx,
             slice_inflight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     fn set_live_frame(&self, frame: Result<DecodedImage, String>) {
@@ -189,7 +194,7 @@ pub struct DaemonWorker {
 impl Drop for DaemonWorker {
     fn drop(&mut self) {
         self.slots.shutdown.store(true, Ordering::SeqCst);
-        self.slots.shutdown_notify.notify_waiters();
+        let _ = self.slots.shutdown_tx.send(true);
         // If a local PrusaSlicer run is currently active, wait briefly so it
         // observes cancellation, terminates its process group, and removes its
         // temporary staging directory before the host exits or switches target.
@@ -242,25 +247,23 @@ impl DaemonWorker {
                 cam_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 // Initial files fetch right away (cancellable on worker drop).
-                let init_cancel = Arc::clone(&worker_slots.shutdown);
-                let init_notify = Arc::clone(&worker_slots.shutdown_notify);
+                let mut init_rx = worker_slots.subscribe_shutdown();
                 tokio::select! {
                     biased;
-                    _ = wait_shutdown(&init_cancel, &init_notify) => return,
+                    _ = wait_shutdown(&mut init_rx) => return,
                     files_res = client.list_files(None) => {
                         send_discrete(&ev_tx, &ctx, WorkerEvent::Files(files_res.map_err(|e| e.to_string())));
                     }
                 }
 
+                let mut loop_rx = worker_slots.subscribe_shutdown();
                 loop {
                     if worker_slots.is_shutdown() {
                         break;
                     }
-                    let loop_cancel = Arc::clone(&worker_slots.shutdown);
-                    let loop_notify = Arc::clone(&worker_slots.shutdown_notify);
                     tokio::select! {
                         biased;
-                        _ = wait_shutdown(&loop_cancel, &loop_notify) => break,
+                        _ = wait_shutdown(&mut loop_rx) => break,
                         cmd = cmd_rx.recv() => {
                             let Some(cmd) = cmd else { break };
                             match cmd {
@@ -403,7 +406,7 @@ impl DaemonWorker {
                                     let bg_ctx = ctx.clone();
                                     let bg_flag = Arc::clone(&slice_inflight);
                                     let bg_cancel = Arc::clone(&worker_slots.shutdown);
-                                    let bg_notify = Arc::clone(&worker_slots.shutdown_notify);
+                                    let mut bg_rx = worker_slots.subscribe_shutdown();
                                     tokio::spawn(async move {
                                         let _guard = ResetFlagGuard(bg_flag);
                                         let res = run_slice_and_upload(
@@ -412,7 +415,7 @@ impl DaemonWorker {
                                             slicer_bin,
                                             config_paths,
                                             Arc::clone(&bg_cancel),
-                                            Arc::clone(&bg_notify),
+                                            bg_rx.clone(),
                                         )
                                         .await;
                                         if bg_cancel.load(Ordering::SeqCst) {
@@ -423,7 +426,7 @@ impl DaemonWorker {
                                         if ok {
                                             let fl = tokio::select! {
                                                 biased;
-                                                _ = wait_shutdown(&bg_cancel, &bg_notify) => return,
+                                                _ = wait_shutdown(&mut bg_rx) => return,
                                                 fl = bg_client.list_files(None) => fl.map_err(|e| e.to_string()),
                                             };
                                             if !bg_cancel.load(Ordering::SeqCst) {
@@ -547,6 +550,7 @@ impl DaemonWorker {
                     }
                 }
             });
+            rt.shutdown_timeout(Duration::from_secs(2));
         });
 
         Self {
@@ -619,14 +623,8 @@ impl Drop for TempSliceDir {
     }
 }
 
-async fn wait_shutdown(flag: &AtomicBool, notify: &Notify) {
-    loop {
-        let notified = notify.notified();
-        if flag.load(Ordering::SeqCst) {
-            return;
-        }
-        notified.await;
-    }
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
 fn read_upload_file(path: &Path) -> Result<Bytes, String> {
@@ -651,7 +649,7 @@ async fn run_slice_and_upload(
     slicer_bin: Option<PathBuf>,
     config_paths: Vec<PathBuf>,
     cancel: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if cancel.load(Ordering::SeqCst) {
         return Err("Slice & upload cancelled".into());
@@ -700,7 +698,7 @@ async fn run_slice_and_upload(
 
     let uploaded = tokio::select! {
         biased;
-        _ = wait_shutdown(&cancel, &cancel_notify) => {
+        _ = wait_shutdown(&mut cancel_rx) => {
             return Err("Slice & upload cancelled".into());
         }
         res = client.upload_file(&remote_name, bytes, true) => {
