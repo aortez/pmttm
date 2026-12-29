@@ -10,11 +10,12 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use pmttm_core::{
-    AddNoteRequest, FileListResponse, RunDetailResponse, RunMetadata, RunOutcome,
-    SafetyUpdateRequest, StatusResponse, TelemetryPoint, default_data_dir,
+    AddNoteRequest, DEFAULT_DAEMON_URL, FileListResponse, RunDetailResponse, RunMetadata,
+    RunOutcome, SafetyUpdateRequest, StatusResponse, TelemetryPoint, default_data_dir,
 };
 
 use crate::chat_dock::{ChatDock, ChatDockConfig, pmttm_chat_theme};
+use crate::settings::DesktopSettings;
 use crate::worker::{DaemonWorker, DecodedImage, UiCommand, WorkerEvent};
 
 const MAX_TEMP_HISTORY: usize = 120;
@@ -47,20 +48,103 @@ pub struct DesktopConfig {
     pub daemon_url: String,
     pub camera_live: bool,
     pub chat: ChatDockConfig,
+    pub settings: DesktopSettings,
+    pub settings_path: Option<PathBuf>,
+    pub settings_load_failed: bool,
+    pub startup_warning: Option<String>,
     pub offline_test: bool,
 }
 
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
-            daemon_url: pmttm_core::DEFAULT_DAEMON_URL.to_owned(),
+            daemon_url: DEFAULT_DAEMON_URL.to_owned(),
             camera_live: true,
             chat: ChatDockConfig {
                 open_on_start: true,
                 ..Default::default()
             },
+            settings: DesktopSettings::default(),
+            settings_path: None,
+            settings_load_failed: false,
+            startup_warning: None,
             offline_test: false,
         }
+    }
+}
+
+impl DesktopConfig {
+    /// Construct a `DesktopConfig` directly from loaded [`DesktopSettings`]
+    /// and its backing path (used in tests and embedded launches).
+    pub fn from_settings(settings: DesktopSettings, settings_path: Option<PathBuf>) -> Self {
+        let normalized = settings.normalized();
+        Self {
+            daemon_url: normalized.daemon_url.clone(),
+            camera_live: normalized.camera_live,
+            chat: ChatDockConfig {
+                profile: normalized.chat_profile.clone(),
+                launcher: normalized.chat_launcher.clone(),
+                playtime_chat_bin: normalized.chat_bin.clone(),
+                state_dir: normalized.chat_state_dir.clone(),
+                open_on_start: normalized.chat_open,
+                ..Default::default()
+            },
+            settings: normalized,
+            settings_path,
+            settings_load_failed: false,
+            startup_warning: None,
+            offline_test: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SettingsDraft {
+    daemon_url: String,
+    chat_profile: String,
+    chat_launcher: String,
+    chat_bin: String,
+    chat_state_dir: String,
+    chat_open: bool,
+    camera_live: bool,
+}
+
+impl SettingsDraft {
+    fn from_settings(s: &DesktopSettings) -> Self {
+        Self {
+            daemon_url: s.daemon_url.clone(),
+            chat_profile: s.chat_profile.clone().unwrap_or_default(),
+            chat_launcher: s
+                .chat_launcher
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            chat_bin: s
+                .chat_bin
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            chat_state_dir: s
+                .chat_state_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            chat_open: s.chat_open,
+            camera_live: s.camera_live,
+        }
+    }
+
+    fn to_settings(&self) -> DesktopSettings {
+        DesktopSettings {
+            daemon_url: self.daemon_url.clone(),
+            chat_profile: Some(self.chat_profile.clone()),
+            chat_launcher: Some(PathBuf::from(&self.chat_launcher)),
+            chat_bin: Some(PathBuf::from(&self.chat_bin)),
+            chat_state_dir: Some(PathBuf::from(&self.chat_state_dir)),
+            chat_open: self.chat_open,
+            camera_live: self.camera_live,
+        }
+        .normalized()
     }
 }
 
@@ -72,10 +156,18 @@ struct TempSample {
 
 pub struct PmttmApp {
     daemon_url: String,
+    offline_test: bool,
     worker: Option<DaemonWorker>,
     tab: WorkbenchTab,
     chat: ChatDock,
     theme_applied: bool,
+
+    settings: DesktopSettings,
+    settings_path: Option<PathBuf>,
+    settings_load_failed: bool,
+    settings_open: bool,
+    settings_draft: SettingsDraft,
+    settings_feedback: Option<(bool, String)>,
 
     status: Option<StatusResponse>,
     status_error: Option<String>,
@@ -121,12 +213,22 @@ impl PmttmApp {
                 ctx.clone(),
             ))
         };
+        let settings = config.settings.normalized();
+        let settings_draft = SettingsDraft::from_settings(&settings);
+        let action_banner = config.startup_warning.map(|msg| (false, msg));
         Self {
             daemon_url: config.daemon_url,
+            offline_test: config.offline_test,
             worker,
             tab: WorkbenchTab::Live,
             chat: ChatDock::new(config.chat),
             theme_applied: true,
+            settings,
+            settings_path: config.settings_path,
+            settings_load_failed: config.settings_load_failed,
+            settings_open: false,
+            settings_draft,
+            settings_feedback: None,
             status: None,
             status_error: None,
             files: None,
@@ -138,7 +240,7 @@ impl PmttmApp {
             live_camera_error: None,
             temp_history: VecDeque::with_capacity(MAX_TEMP_HISTORY),
             upload_path_input: String::new(),
-            action_banner: None,
+            action_banner,
             thumbnails: BTreeMap::new(),
             thumbnail_order: VecDeque::new(),
             thumbnails_requested: BTreeSet::new(),
@@ -180,6 +282,72 @@ impl PmttmApp {
         if let Some(w) = &self.worker {
             w.send(cmd);
         }
+    }
+
+    fn persist_settings_quietly(&mut self) {
+        if self.settings_load_failed {
+            return;
+        }
+        let Some(path) = self.settings_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.settings.save(path) {
+            self.action_banner = Some((false, err));
+        }
+    }
+
+    fn open_settings_dialog(&mut self) {
+        self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        let live_profile = self.chat.profile().trim();
+        if !live_profile.is_empty() {
+            self.settings_draft.chat_profile = live_profile.to_owned();
+        }
+        self.settings_feedback = None;
+        self.settings_open = true;
+    }
+
+    fn save_settings_from_draft(&mut self, ctx: &egui::Context) {
+        let next = self.settings_draft.to_settings();
+        let saved_msg = if let Some(path) = self.settings_path.as_deref() {
+            match next.save(path) {
+                Ok(()) => {
+                    self.settings_load_failed = false;
+                    format!("Saved settings to {}", path.display())
+                }
+                Err(err) => {
+                    self.settings_feedback = Some((false, err));
+                    return;
+                }
+            }
+        } else {
+            "Applied settings (in-memory only)".to_owned()
+        };
+
+        self.settings = next.clone();
+        self.settings_draft = SettingsDraft::from_settings(&next);
+        self.chat.apply_settings(
+            next.chat_profile.clone(),
+            next.chat_launcher.clone(),
+            next.chat_bin.clone(),
+            next.chat_state_dir.clone(),
+        );
+
+        if self.daemon_url != next.daemon_url {
+            self.daemon_url = next.daemon_url.clone();
+            self.status_error = None;
+            self.files_error = None;
+            self.live_camera_error = None;
+            if !self.offline_test {
+                self.worker = Some(DaemonWorker::spawn(
+                    self.daemon_url.clone(),
+                    self.camera_live,
+                    ctx.clone(),
+                ));
+            }
+        }
+
+        self.settings_feedback = Some((true, saved_msg.clone()));
+        self.action_banner = Some((true, saved_msg));
     }
 
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
@@ -353,6 +521,8 @@ impl PmttmApp {
         };
         if ui.selectable_label(self.chat.open, chat_label).clicked() {
             self.chat.open = !self.chat.open;
+            self.settings.chat_open = self.chat.open;
+            self.persist_settings_quietly();
         }
         ui.separator();
 
@@ -370,6 +540,22 @@ impl PmttmApp {
             self.tab = WorkbenchTab::Runs;
             self.send_cmd(UiCommand::RefreshRuns);
         }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .selectable_label(self.settings_open, "Settings")
+                .on_hover_text(
+                    "Configure persistent Playtime profile, daemon URL, and startup defaults",
+                )
+                .clicked()
+            {
+                if self.settings_open {
+                    self.settings_open = false;
+                } else {
+                    self.open_settings_dialog();
+                }
+            }
+        });
     }
 
     fn render_telemetry(&self, ui: &mut Ui, state_str: &str) {
@@ -535,6 +721,8 @@ impl PmttmApp {
                 let toggle = if self.camera_live { "Live: ON" } else { "Live: OFF" };
                 if ui.selectable_label(self.camera_live, toggle).clicked() {
                     self.camera_live = !self.camera_live;
+                    self.settings.camera_live = self.camera_live;
+                    self.persist_settings_quietly();
                     self.send_cmd(UiCommand::SetCameraLive(self.camera_live));
                 }
                 if ui.button("Save JPG").clicked() {
@@ -1185,6 +1373,7 @@ impl PmttmApp {
 
         if self.chat.open {
             let daemon_url = self.daemon_url.clone();
+            let was_open = self.chat.open;
             // Leave room for both workbench columns as the window narrows.
             let workbench_width = MIN_CAMERA_WIDTH
                 + MIN_FILES_WIDTH
@@ -1204,6 +1393,16 @@ impl PmttmApp {
                 .show_inside(ui, |ui| {
                     self.chat.show(ui, &daemon_url);
                 });
+            if let Some(profile) = self.chat.take_profile_to_persist()
+                && self.settings.chat_profile.as_deref() != Some(profile.as_str())
+            {
+                self.settings.chat_profile = Some(profile);
+                self.persist_settings_quietly();
+            }
+            if self.chat.open != was_open {
+                self.settings.chat_open = self.chat.open;
+                self.persist_settings_quietly();
+            }
         }
 
         egui::CentralPanel::default()
@@ -1216,6 +1415,196 @@ impl PmttmApp {
                 WorkbenchTab::Live => self.render_live_workbench(ui),
                 WorkbenchTab::Runs => self.render_runs_tab(ui),
             });
+
+        if self.settings_open {
+            self.render_settings_window(&ctx);
+        }
+    }
+
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        let mut want_save = false;
+        let mut want_reset = false;
+        let mut want_close = false;
+
+        egui::Window::new("Settings")
+            .id(egui::Id::new("pmttm_settings_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(vec2(480.0, 0.0))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(452.0);
+                let path_label = match &self.settings_path {
+                    Some(p) => format!("Config file: {}", p.display()),
+                    None => "Config file: in-memory (persistence disabled)".to_owned(),
+                };
+                ui.label(
+                    RichText::new(path_label)
+                        .font(FontId::monospace(10.5))
+                        .color(INK_MUTED),
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("PLAYTIME OPERATOR CHAT")
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(TEAL),
+                );
+                ui.add_space(4.0);
+                let profile_lbl = ui.label(
+                    RichText::new("Default Playtime profile")
+                        .size(11.5)
+                        .color(INK_SECONDARY),
+                );
+                let profile_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings_draft.chat_profile)
+                            .hint_text("e.g. your-vl-profile")
+                            .desired_width(ui.available_width()),
+                    )
+                    .labelled_by(profile_lbl.id);
+                if profile_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    want_save = true;
+                }
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.settings_draft.chat_open,
+                    "Open Operator Chat drawer on startup",
+                );
+                if self.chat.is_connected() {
+                    ui.label(
+                        RichText::new(
+                            "Chat profile and path changes apply the next time you Connect.",
+                        )
+                        .size(10.5)
+                        .color(AMBER),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("DAEMON & CAMERA")
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(TEAL),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("pmttmd daemon URL")
+                        .size(11.5)
+                        .color(INK_SECONDARY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.daemon_url)
+                        .hint_text(DEFAULT_DAEMON_URL)
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.settings_draft.camera_live,
+                    "Start live camera feed on startup",
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("ADVANCED PLAYTIME PATHS (OPTIONAL)")
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(TEAL),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Launcher script (run-strata.py)")
+                        .size(11.0)
+                        .color(INK_SECONDARY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.chat_launcher)
+                        .hint_text("leave blank to auto-detect")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("playtime-chat binary")
+                        .size(11.0)
+                        .color(INK_SECONDARY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.chat_bin)
+                        .hint_text("leave blank to auto-detect")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Chat state directory")
+                        .size(11.0)
+                        .color(INK_SECONDARY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.chat_state_dir)
+                        .hint_text("leave blank for default XDG state dir")
+                        .desired_width(ui.available_width()),
+                );
+
+                if let Some((ok, msg)) = &self.settings_feedback {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.5)
+                            .color(if *ok { EMERALD } else { ROSE }),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save Settings")
+                            .strong()
+                            .color(Color32::from_rgb(16, 26, 24)),
+                    )
+                    .fill(TEAL);
+                    if ui.add(save_btn).clicked() {
+                        want_save = true;
+                    }
+                    if ui
+                        .button("Reset Defaults")
+                        .on_hover_text(
+                            "Reset form fields to defaults (click Save Settings to persist)",
+                        )
+                        .clicked()
+                    {
+                        want_reset = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            want_close = true;
+                        }
+                    });
+                });
+            });
+
+        self.settings_open = open && !want_close;
+        if want_reset {
+            self.settings_draft = SettingsDraft::from_settings(&DesktopSettings::default());
+            self.settings_feedback = None;
+        }
+        if want_save {
+            self.save_settings_from_draft(ctx);
+        }
     }
 }
 

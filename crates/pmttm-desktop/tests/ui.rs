@@ -1,3 +1,6 @@
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use eframe::egui::vec2;
 use egui_kittest::{
     Harness,
@@ -9,6 +12,9 @@ use pmttm_core::{
 };
 use pmttm_desktop::app::{DesktopConfig, PmttmApp, WorkbenchTab};
 use pmttm_desktop::chat_dock::pmttm_chat_theme;
+use pmttm_desktop::settings::DesktopSettings;
+
+static TEST_CFG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sample_status() -> StatusResponse {
     StatusResponse {
@@ -212,4 +218,87 @@ fn desktop_workbench_renders_live_and_runs_tabs_with_chat_dock() {
     harness.step();
     assert!(harness.query_by_label("Open review").is_some());
     assert!(harness.query_by_label("Ask Chat to review").is_some());
+}
+
+#[test]
+fn settings_dialog_and_toggles_persist_and_reload_profile() {
+    let seq = TEST_CFG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pmttm-desktop-ui-settings-{}-{seq}",
+        std::process::id()
+    ));
+    let settings_path = temp_dir.join("desktop.json");
+
+    let mut cfg =
+        DesktopConfig::from_settings(DesktopSettings::default(), Some(settings_path.clone()));
+    cfg.offline_test = true;
+    let mut app = PmttmApp::new(&eframe::egui::Context::default(), cfg);
+    app.set_status_for_test(sample_status());
+
+    let mut harness = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .build_ui_state(|ui, app: &mut PmttmApp| app.render_ui(ui), app);
+    pmttm_chat_theme().apply(&harness.ctx);
+    harness.step();
+
+    harness.get_by_label("Settings").click();
+    harness.run();
+    assert!(harness.query_by_label("Save Settings").is_some());
+
+    let profile_input = harness.get_by_label("Default Playtime profile");
+    profile_input.click();
+    profile_input.type_text("test-vl-profile");
+    harness.run();
+
+    harness.get_by_label("Save Settings").click();
+    harness.run();
+    assert_eq!(
+        harness.state_mut().chat_dock_mut().profile(),
+        "test-vl-profile"
+    );
+
+    harness.get_by_label("Close").click();
+    harness.run();
+    assert!(harness.query_by_label("Save Settings").is_none());
+
+    harness.get_by_label("Live: ON").click();
+    harness.run();
+    harness.get_by_label("Hide").click();
+    harness.run();
+
+    let reloaded = DesktopSettings::load(&settings_path).expect("reload saved desktop.json");
+    assert_eq!(reloaded.chat_profile.as_deref(), Some("test-vl-profile"));
+    assert!(!reloaded.camera_live);
+    assert!(!reloaded.chat_open);
+
+    let mut next_cfg = DesktopConfig::from_settings(reloaded, Some(settings_path.clone()));
+    next_cfg.offline_test = true;
+    next_cfg.chat.launcher = Some(temp_dir.join("nonexistent-launcher.py"));
+    let mut next_app = PmttmApp::new(&eframe::egui::Context::default(), next_cfg);
+    assert_eq!(next_app.chat_dock_mut().profile(), "test-vl-profile");
+    assert!(!next_app.chat_dock_mut().open);
+
+    // Also verify entering a profile directly in the Chat drawer persists it on Connect.
+    next_app.chat_dock_mut().open = true;
+    let mut harness2 = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .build_ui_state(|ui, app: &mut PmttmApp| app.render_ui(ui), next_app);
+    pmttm_chat_theme().apply(&harness2.ctx);
+    harness2.step();
+
+    let chat_profile = harness2.get_by_label("Playtime profile");
+    chat_profile.click();
+    chat_profile.type_text("-v2");
+    harness2.run();
+    harness2.get_by_label("Connect").click();
+    harness2.run();
+
+    let reloaded2 = DesktopSettings::load(&settings_path).expect("reload after connect");
+    assert_eq!(
+        reloaded2.chat_profile.as_deref(),
+        Some("test-vl-profile-v2")
+    );
+    harness2.state_mut().chat_dock_mut().disconnect();
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -49,6 +49,7 @@ pmttm review --open                                 # open latest offline print 
 ## Storage & systemd
 
 - Recorded runs live under `$PMTTM_DATA_DIR/runs/` (default `$XDG_DATA_HOME/pmttm/runs/` or `~/.local/share/pmttm/runs/`).
+- `pmttm-desktop` persists preferences (default Playtime profile, daemon URL, and startup toggles) in `$XDG_CONFIG_HOME/pmttm/desktop.json` (or `~/.config/pmttm/desktop.json`), editable via **Settings** or overridden per launch with CLI flags.
 - User service template: [systemd/pmttmd.service](systemd/pmttmd.service). Put `PMTTM_PRINTER_URL` and optional `PMTTM_CAMERA_RTSP` / `PMTTM_METRICS_BIND` in `~/.config/pmttm/env`, then manage with `systemctl --user status pmttmd.service`.
 
 ## Further docs
