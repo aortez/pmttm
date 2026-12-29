@@ -511,6 +511,7 @@ async fn recorded_print_with_video_records_segments_and_serves_http_and_review()
             enabled: true,
             fps: 5,
             stall_timeout: Duration::from_secs(3),
+            encoder_program: None,
         },
     )
     .expect("recorder with video");
@@ -575,15 +576,10 @@ async fn recorded_print_with_video_records_segments_and_serves_http_and_review()
     assert_eq!(detail.video_segments[0].path, "video/segment_001.mp4");
     assert_eq!(detail.video_segments[0].end_reason, "print_ended");
 
-    // Verify HTTP video segment streaming endpoint returns valid MP4 bytes.
+    // Verify HTTP video segment streaming endpoint returns valid MP4 bytes + Accept-Ranges.
     let http = reqwest::Client::new();
-    let resp = http
-        .get(format!(
-            "{base_url}/api/v1/runs/{run_id}/video/segment_001.mp4"
-        ))
-        .send()
-        .await
-        .expect("GET video segment");
+    let seg_url = format!("{base_url}/api/v1/runs/{run_id}/video/segment_001.mp4");
+    let resp = http.get(&seg_url).send().await.expect("GET video segment");
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers()
@@ -591,10 +587,56 @@ async fn recorded_print_with_video_records_segments_and_serves_http_and_review()
             .and_then(|v| v.to_str().ok()),
         Some("video/mp4")
     );
-    let bytes = resp.bytes().await.expect("video bytes");
-    assert!(bytes.len() > 256, "MP4 body should be non-empty");
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let full_bytes = resp.bytes().await.expect("video bytes");
+    assert!(full_bytes.len() > 256, "MP4 body should be non-empty");
 
-    // Path traversal / hidden temp file rejection.
+    // Verify single-range HTTP 206 Partial Content and 416 Range Not Satisfiable.
+    let partial = http
+        .get(&seg_url)
+        .header(reqwest::header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .expect("GET partial range");
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        partial
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-15/{}", full_bytes.len()).as_str())
+    );
+    assert_eq!(
+        &partial.bytes().await.expect("partial bytes")[..],
+        &full_bytes[..16]
+    );
+
+    let suffix = http
+        .get(&seg_url)
+        .header(reqwest::header::RANGE, "bytes=-10")
+        .send()
+        .await
+        .expect("GET suffix range");
+    assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        &suffix.bytes().await.expect("suffix bytes")[..],
+        &full_bytes[full_bytes.len() - 10..]
+    );
+
+    let oob = http
+        .get(&seg_url)
+        .header(reqwest::header::RANGE, "bytes=99999999-")
+        .send()
+        .await
+        .expect("GET out-of-range");
+    assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Path traversal, hidden temp file, and symlink rejection.
     let bad = http
         .get(format!(
             "{base_url}/api/v1/runs/{run_id}/video/.segment_001.tmp.mp4"
@@ -604,7 +646,199 @@ async fn recorded_print_with_video_records_segments_and_serves_http_and_review()
         .expect("GET hidden segment");
     assert_eq!(bad.status(), StatusCode::NOT_FOUND);
 
+    #[cfg(unix)]
+    {
+        let secret = tmp.path().join("outside.mp4");
+        std::fs::write(&secret, b"secret-outside-run").expect("write outside");
+        let link = tmp
+            .path()
+            .join("runs")
+            .join(&run_id)
+            .join("video/linked.mp4");
+        std::os::unix::fs::symlink(&secret, &link).expect("symlink");
+        let sym_resp = http
+            .get(format!("{base_url}/api/v1/runs/{run_id}/video/linked.mp4"))
+            .send()
+            .await
+            .expect("GET symlink");
+        assert_eq!(sym_resp.status(), StatusCode::NOT_FOUND);
+    }
+
     // Offline review includes the recorded video segment.
     let run_dir = tmp.path().join("runs").join(&run_id);
     wait_for_review(&run_dir, "video/segment_001.mp4").await;
+}
+
+#[tokio::test]
+async fn coordinated_shutdown_closes_mjpeg_prevents_duplicate_runs_and_awaits_finalizers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(10.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::with_video(
+        tmp.path(),
+        pmttmd::video::VideoRecordConfig {
+            enabled: true,
+            fps: 5,
+            stall_timeout: Duration::from_secs(3),
+            encoder_program: None,
+        },
+    )
+    .expect("recorder");
+    let state = AppState::new(backend, camera, recorder);
+    state.refresh_poll().await.expect("initial poll");
+
+    let poller = Arc::clone(&state).spawn_poller(Duration::from_millis(200));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let serve_state = Arc::clone(&state);
+    let mut serve_shutdown = state.subscribe_shutdown();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router(serve_state))
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.changed().await;
+            })
+            .await
+            .expect("serve");
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = PmttmClient::new(&base_url).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start");
+
+    // Open a long-lived MJPEG viewer stream while recording is active.
+    let mut mjpeg_resp = reqwest::Client::new()
+        .get(format!("{base_url}/api/v1/camera/mjpeg"))
+        .send()
+        .await
+        .expect("connect mjpeg");
+    assert_eq!(mjpeg_resp.status(), StatusCode::OK);
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), mjpeg_resp.chunk())
+        .await
+        .expect("mjpeg chunk")
+        .expect("chunk ok");
+    assert!(first_chunk.is_some());
+
+    // Record for ~600ms, then trigger coordinated shutdown while MJPEG & poller are live.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    state.trigger_shutdown();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = mjpeg_resp.chunk().await {}
+        server_task.await.expect("server join");
+        poller.await.expect("poller join");
+        state.recorder.shutdown().await;
+    })
+    .await
+    .expect("coordinated shutdown should complete promptly");
+
+    let runs = state.recorder.list_runs();
+    assert_eq!(runs.len(), 1, "shutdown must not create duplicate runs");
+    let detail = state.recorder.get_run(&runs[0].id).expect("detail");
+    assert!(
+        detail.run.video_ready,
+        "active video must be published on shutdown"
+    );
+    assert_eq!(detail.video_segments.len(), 1);
+    assert!(
+        tmp.path()
+            .join("runs")
+            .join(&runs[0].id)
+            .join(pmttm_review::REVIEW_FILE)
+            .is_file(),
+        "review HTML must be generated before shutdown completes"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_immediately_after_stop_awaits_in_flight_finalizer_and_job_switch_bounds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(10.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::with_video(
+        tmp.path(),
+        pmttmd::video::VideoRecordConfig {
+            enabled: true,
+            fps: 5,
+            stall_timeout: Duration::from_secs(3),
+            encoder_program: None,
+        },
+    )
+    .expect("recorder");
+    let state = AppState::new(backend, camera, recorder);
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let app = router(Arc::clone(&state));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start run 1");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    client.stop_job().await.expect("stop run 1");
+
+    // Start run 2 shortly after stopping run 1 while camera is hot.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start run 2");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    client.stop_job().await.expect("stop run 2");
+
+    // Immediately call shutdown without sleeping for background finalizers.
+    state.recorder.shutdown().await;
+
+    let runs = state.recorder.list_runs();
+    assert_eq!(runs.len(), 2, "expected two distinct runs");
+    for run in &runs {
+        let detail = state.recorder.get_run(&run.id).expect("detail");
+        assert!(detail.run.video_ready, "run {} video must be ready", run.id);
+        assert_eq!(detail.video_segments.len(), 1);
+        assert!(
+            detail.video_segments[0].started_at_ms >= run.started_at_ms,
+            "video segment must never start before its run started"
+        );
+        assert!(
+            tmp.path()
+                .join("runs")
+                .join(&run.id)
+                .join(pmttm_review::REVIEW_FILE)
+                .is_file(),
+            "review HTML must exist for run {}",
+            run.id
+        );
+    }
 }

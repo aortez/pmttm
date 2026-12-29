@@ -97,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enabled: args.record_video,
         fps: args.record_video_fps,
         stall_timeout: Duration::from_secs(args.record_video_stall_secs.max(1)),
+        encoder_program: None,
     };
     let recorder = RunRecorder::with_video(&data_dir, video_config)?;
 
@@ -153,7 +154,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Perform an initial poll before accepting traffic, then run background poller.
     let _ = state.refresh_poll().await;
-    Arc::clone(&state).spawn_poller(Duration::from_millis(args.poll_ms.max(250)));
+    let poller_handle =
+        Arc::clone(&state).spawn_poller(Duration::from_millis(args.poll_ms.max(250)));
 
     let listener = TcpListener::bind(args.bind).await?;
     info!(
@@ -163,11 +165,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "pmttmd listening"
     );
 
-    let recorder_for_shutdown = Arc::clone(&state.recorder);
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
+    let shutdown_state = Arc::clone(&state);
+    axum::serve(listener, router(Arc::clone(&state)))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // Immediately stop polling and close long-lived streaming HTTP responses
+            // so Axum can drain promptly and recorder finalization can complete.
+            shutdown_state.trigger_shutdown();
+        })
         .await?;
-    recorder_for_shutdown.shutdown().await;
+    let _ = poller_handle.await;
+    state.recorder.shutdown().await;
     Ok(())
 }
 

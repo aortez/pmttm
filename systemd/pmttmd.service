@@ -9,6 +9,8 @@ Environment=RUST_LOG=pmttmd=info
 # Set PMTTM_PRINTER_URL and optional PMTTM_CAMERA_RTSP in ~/.config/pmttm/env
 EnvironmentFile=-%h/.config/pmttm/env
 ExecStart=%h/.local/bin/pmttmd --bind 127.0.0.1:7431
+KillMode=mixed
+TimeoutStopSec=30
 Restart=on-failure
 RestartSec=3
 

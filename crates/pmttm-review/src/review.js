@@ -5,21 +5,25 @@ const { run, samples, frames, content, warnings, timelapse_fps: fps, estimated_t
 const archive = $("media") && new Map(Object.entries(JSON.parse($("media").textContent)));
 const cache = new Map();
 
-// Portable pages decode only the clip or frame being viewed.
+// Portable pages decode only the clip or frame being viewed, reassembling
+// bounded base64 blocks so multi-hundred-MB recordings stay well under browser
+// per-string length limits.
 function media(path) {
     if (!archive) return "./" + path.split("/").map(encodeURIComponent).join("/");
     if (cache.has(path)) return cache.get(path);
-    const [id, type] = archive.get(path);
-    const node = $("file-" + id);
-    const raw = node.textContent;
+    const [id, type, parts = 1] = archive.get(path);
     const chunks = [];
-    for (let i = 0; i < raw.length; i += 65536) {
-        const part = raw.slice(i, i + 65536);
-        chunks.push(Uint8Array.fromBase64 ? Uint8Array.fromBase64(part)
-            : Uint8Array.from(atob(part), c => c.charCodeAt(0)));
+    for (let p = 0; p < parts; p++) {
+        const node = $(p === 0 ? "file-" + id : "file-" + id + "-" + p);
+        const raw = node.textContent;
+        for (let i = 0; i < raw.length; i += 65536) {
+            const part = raw.slice(i, i + 65536);
+            chunks.push(Uint8Array.fromBase64 ? Uint8Array.fromBase64(part)
+                : Uint8Array.from(atob(part), c => c.charCodeAt(0)));
+        }
+        node.remove();
     }
     const url = URL.createObjectURL(new Blob(chunks, { type }));
-    node.remove();
     cache.set(path, url);
     return url;
 }
@@ -153,6 +157,7 @@ function contributions() {
 const video = $("player");
 let cursor = 0;
 let active = null;
+let preferred = null;
 const sources = [];
 if (frames.length) sources.push({ kind:"stills", label:"Frames" });
 if (fps) sources.push({ kind:"fast", label:"Timelapse", path:"timelapse.mp4" });
@@ -169,10 +174,11 @@ function still(i, t) {
     $("frame-number").textContent = "Frame " + (i + 1) + " / " + frames.length + "  ·  " + stamp(frame.at_s);
     draw(t ?? frame.at_s);
 }
-function select(source, t) {
+function select(source, t, keepPreference = false) {
     video.pause();
     video.onloadedmetadata = null;
     active = source;
+    if (!keepPreference) preferred = source;
     for (const s of sources) s.button.setAttribute("aria-pressed", s === source);
     const photos = source.kind === "stills";
     $("stills").hidden = !photos;
@@ -201,15 +207,36 @@ function covers(s, t) {
 function seek(seconds) {
     const t = clamp(seconds);
     if (!active) { draw(t); return; }
-    if (active.kind === "stills") { still(frameAt(t), t); return; }
-    if (active.kind === "clip" && !covers(active, t)) {
-        const fallback = sources.find(s => covers(s, t)) || sources.find(s => s.kind !== "clip");
-        if (fallback) { select(fallback, t); return; }
+    if (preferred?.kind === "clip") {
+        if (covers(active, t)) {
+            if (video.readyState < 1) {
+                video.onloadedmetadata = () => { video.playbackRate = +$("speed").value; seek(t); };
+            } else {
+                video.currentTime = Math.min(video.duration, t - active.start_s);
+            }
+            draw(t);
+            return;
+        }
+        const match = sources.find(s => covers(s, t));
+        if (match) { select(match, t, true); return; }
+        const fallback = sources.find(s => s.kind !== "clip");
+        if (fallback) {
+            if (active !== fallback) select(fallback, t, true);
+            else if (fallback.kind === "stills") still(frameAt(t), t);
+            else {
+                const intact = frames.length && frames.length === run.frame_count;
+                video.currentTime = intact ? frameAt(t) / fps : t / (duration || 1) * video.duration;
+                draw(t);
+            }
+            $("caption").textContent = "No video clip covers " + stamp(t) + " (showing " + fallback.label + ").";
+            return;
+        }
         video.pause();
         $("caption").textContent = "No clip covers " + stamp(t) + ". Select a recording to resume.";
         draw(t);
         return;
     }
+    if (active.kind === "stills") { still(frameAt(t), t); return; }
     if (video.readyState < 1) {
         video.onloadedmetadata = () => { video.playbackRate = +$("speed").value; seek(t); };
     } else if (active.kind === "fast") {

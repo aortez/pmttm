@@ -8,6 +8,7 @@ use pmttm_core::CameraStatus;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Minimal valid 1x1 gray JPEG used in `--mock` mode so downstream JPEG/ffmpeg
@@ -30,6 +31,7 @@ pub(crate) const MOCK_JPEG: &[u8] = &[
 pub struct FrameData {
     pub seq: u64,
     pub captured_at_ms: i64,
+    pub captured_at: Instant,
     pub bytes: Bytes,
 }
 
@@ -91,6 +93,13 @@ impl CameraHub {
 
     pub fn is_configured(&self) -> bool {
         !matches!(self.source, CameraSource::Disabled)
+    }
+
+    pub fn configured_fps(&self) -> u32 {
+        match self.source {
+            CameraSource::Rtsp { fps, .. } | CameraSource::Mock { fps } => fps,
+            CameraSource::Disabled => 0,
+        }
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -170,9 +179,14 @@ impl CameraHub {
     }
 
     async fn publish(&self, bytes: Bytes) {
+        self.publish_at(now_ms(), Instant::now(), bytes).await;
+    }
+
+    async fn publish_at(&self, captured_at_ms: i64, captured_at: Instant, bytes: Bytes) {
         let frame = FrameData {
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            captured_at_ms: now_ms(),
+            captured_at_ms,
+            captured_at,
             bytes,
         };
         *self.latest.write().await = Some(frame.clone());
@@ -183,6 +197,16 @@ impl CameraHub {
     #[cfg(test)]
     pub(crate) async fn publish_for_test(&self, bytes: Bytes) {
         self.publish(bytes).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn publish_at_for_test(
+        &self,
+        captured_at_ms: i64,
+        captured_at: Instant,
+        bytes: Bytes,
+    ) {
+        self.publish_at(captured_at_ms, captured_at, bytes).await;
     }
 
     async fn run_worker(self: Arc<Self>) {

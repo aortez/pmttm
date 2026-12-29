@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pmttm_core::{
@@ -13,6 +14,7 @@ use time::OffsetDateTime;
 use time::format_description::parse_borrowed;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::backend::PrinterPoll;
@@ -55,7 +57,9 @@ struct UtilitySuppression {
 pub struct RunRecorder {
     runs_dir: PathBuf,
     video_config: VideoRecordConfig,
+    shutting_down: AtomicBool,
     active: Mutex<Option<ActiveRun>>,
+    finalizers: Mutex<Vec<JoinHandle<()>>>,
     utility_suppression: Mutex<Option<UtilitySuppression>>,
 }
 
@@ -73,7 +77,9 @@ impl RunRecorder {
         let recorder = Arc::new(Self {
             runs_dir,
             video_config,
+            shutting_down: AtomicBool::new(false),
             active: Mutex::new(None),
+            finalizers: Mutex::new(Vec::new()),
             utility_suppression: Mutex::new(None),
         });
         recorder.close_orphaned_runs();
@@ -163,30 +169,58 @@ impl RunRecorder {
         }
     }
 
-    /// Gracefully flush any in-progress video segment and close an active run
-    /// when `pmttmd` is shutting down.
+    /// Gracefully flush any in-progress video segment, close any active run,
+    /// and await all in-flight background finalizers when `pmttmd` shuts down.
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+
         let active = {
             let mut guard = self.active.lock().await;
-            guard.take()
+            let mut run = guard.take();
+            if let Some(r) = run.as_mut()
+                && let Some(vs) = r.video_session.as_ref()
+            {
+                vs.request_stop(now_ms());
+            }
+            run
         };
-        let Some(mut run) = active else {
-            return;
-        };
-        let segments = match run.video_session.take() {
-            Some(session) => session.finish().await,
-            None => Vec::new(),
-        };
-        let now = now_ms();
-        run.meta.outcome = RunOutcome::Unknown;
-        run.meta.ended_at_ms = Some(now);
-        run.meta.duration_s = Some(((now - run.meta.started_at_ms).max(0) / 1000) as u64);
-        if !segments.is_empty() {
-            run.meta.video_ready = true;
-            run.meta.video_segments = segments.len() as u32;
+        if let Some(mut run) = active {
+            let end_ms = now_ms();
+            let segments = match run.video_session.take() {
+                Some(session) => session.finish(end_ms).await,
+                None => load_video_segments(&run.dir),
+            };
+            run.meta.outcome = RunOutcome::Unknown;
+            run.meta.ended_at_ms = Some(end_ms);
+            run.meta.duration_s = Some(((end_ms - run.meta.started_at_ms).max(0) / 1000) as u64);
+            if !segments.is_empty() {
+                run.meta.video_ready = true;
+                run.meta.video_segments = segments.len() as u32;
+            }
+            let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
+            refresh_review_async(run.dir).await;
         }
-        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
-        refresh_review(run.dir);
+
+        // Wait for any already-completed run finalizers (video flush, timelapse,
+        // review rebuild) so completed recordings are never left half-published.
+        loop {
+            let pending: Vec<JoinHandle<()>> = {
+                let mut guard = self.finalizers.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for handle in pending {
+                let _ = handle.await;
+            }
+        }
+    }
+
+    async fn track_finalizer(&self, handle: JoinHandle<()>) {
+        let mut guard = self.finalizers.lock().await;
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
     }
 
     pub async fn active_summary(&self) -> Option<ActiveRecording> {
@@ -205,6 +239,9 @@ impl RunRecorder {
     }
 
     pub async fn on_poll(self: &Arc<Self>, poll: &PrinterPoll, camera: &Arc<CameraHub>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let state = poll.printer.normalized_state();
         let is_active = poll.printer.is_active_print();
         // Standalone ATTENTION/PAUSED without a job (e.g. heating the nozzle for
@@ -226,11 +263,14 @@ impl RunRecorder {
             }
         }
 
-        let mut to_finalize: Option<(RunMetadata, PathBuf, Option<VideoSession>)> = None;
+        let mut to_finalize: Option<(RunMetadata, PathBuf, i64, Option<VideoSession>)> = None;
         let mut need_frame_capture: Option<(PathBuf, u64, Option<f64>)> = None;
 
         {
             let mut guard = self.active.lock().await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
 
             // If a different job started while a previous run was still open, close the old one.
             let job_switched = guard.as_ref().is_some_and(|r| {
@@ -243,6 +283,12 @@ impl RunRecorder {
             if (!is_active || job_switched)
                 && let Some(mut old) = guard.take()
             {
+                // Signal the previous video session synchronously at the exact run
+                // boundary before any snapshot awaits or new run creation.
+                let video_session = old.video_session.take();
+                if let Some(vs) = video_session.as_ref() {
+                    vs.request_stop(now);
+                }
                 let outcome = infer_outcome(&state, old.meta.final_progress);
                 old.meta.outcome = outcome;
                 old.meta.ended_at_ms = Some(now);
@@ -250,12 +296,16 @@ impl RunRecorder {
                 let _ = append_telemetry(&old.dir, &telemetry_point(now, poll));
                 old.meta.sample_count += 1;
                 let _ = write_json_atomic(&old.dir.join("run.json"), &old.meta);
-                to_finalize = Some((old.meta, old.dir, old.video_session.take()));
+                to_finalize = Some((old.meta, old.dir, now, video_session));
             }
 
             if is_active {
                 if guard.is_none() && can_start_run {
-                    match create_run(&self.runs_dir, now, poll) {
+                    // When switching directly from a closed run, ensure the new run's
+                    // start timestamp is strictly after the old run's stop cutoff so
+                    // boundary frames never belong to both runs.
+                    let run_start_ms = if job_switched { now + 1 } else { now };
+                    match create_run(&self.runs_dir, run_start_ms, poll) {
                         Ok(mut new_run) => {
                             info!(run_id = %new_run.meta.id, file = %new_run.meta.display_name, "started recording print run");
                             camera.set_recording_active(true);
@@ -263,7 +313,8 @@ impl RunRecorder {
                                 new_run.video_session = Some(VideoSession::start(
                                     new_run.dir.clone(),
                                     Arc::clone(camera),
-                                    self.video_config,
+                                    self.video_config.clone(),
+                                    new_run.meta.started_at_ms,
                                 ));
                             }
                             need_frame_capture =
@@ -384,6 +435,14 @@ impl RunRecorder {
                         }
                     }
 
+                    if let Some(vs) = run.video_session.as_ref() {
+                        let segs = vs.completed_segment_count();
+                        if segs > run.meta.video_segments {
+                            run.meta.video_segments = segs;
+                            run.meta.video_ready = true;
+                        }
+                    }
+
                     if now - run.last_meta_flush_ms >= 15_000 {
                         let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
                         run.last_meta_flush_ms = now;
@@ -415,7 +474,7 @@ impl RunRecorder {
             }
         }
 
-        if let Some((mut meta, dir, video_session)) = to_finalize {
+        if let Some((mut meta, dir, cutoff_ms, video_session)) = to_finalize {
             // Best-effort final snapshot of the finished bed.
             if let Ok(frame) = camera.snapshot(Duration::from_secs(3)).await {
                 let idx = meta.frame_count + 1;
@@ -431,9 +490,9 @@ impl RunRecorder {
                 "finished recording print run"
             );
             let recorder = Arc::clone(self);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 if let Some(session) = video_session {
-                    let segments = session.finish().await;
+                    let segments = session.finish(cutoff_ms).await;
                     if !segments.is_empty() {
                         let count = segments.len() as u32;
                         recorder
@@ -451,8 +510,9 @@ impl RunRecorder {
                         .await;
                     info!(run_id = %meta.id, "stitched timelapse.mp4");
                 }
-                refresh_review(dir);
+                refresh_review_async(dir).await;
             });
+            self.track_finalizer(handle).await;
         }
     }
 
@@ -478,8 +538,13 @@ impl RunRecorder {
         for entry in entries.flatten() {
             let meta_path = entry.path().join("run.json");
             if let Ok(text) = fs::read_to_string(&meta_path)
-                && let Ok(meta) = serde_json::from_str::<RunMetadata>(&text)
+                && let Ok(mut meta) = serde_json::from_str::<RunMetadata>(&text)
             {
+                let indexed = load_video_segments(&entry.path()).len() as u32;
+                if indexed > meta.video_segments {
+                    meta.video_segments = indexed;
+                    meta.video_ready = true;
+                }
                 runs.push(meta);
             }
         }
@@ -491,7 +556,7 @@ impl RunRecorder {
         let dir = self.run_dir(run_id)?;
         let text = fs::read_to_string(dir.join("run.json"))
             .map_err(|_| format!("run '{run_id}' not found"))?;
-        let run: RunMetadata =
+        let mut run: RunMetadata =
             serde_json::from_str(&text).map_err(|e| format!("corrupt run.json: {e}"))?;
         let mut frames = Vec::new();
         if let Ok(entries) = fs::read_dir(dir.join("frames")) {
@@ -505,6 +570,11 @@ impl RunRecorder {
         }
         frames.sort();
         let video_segments = load_video_segments(&dir);
+        let indexed = video_segments.len() as u32;
+        if indexed > run.video_segments {
+            run.video_segments = indexed;
+            run.video_ready = true;
+        }
         Ok(RunDetailResponse {
             run,
             frames,
@@ -551,14 +621,32 @@ impl RunRecorder {
         if !segment_name.ends_with(".mp4") || segment_name.starts_with('.') {
             return Err(format!("invalid video segment '{segment_name}'"));
         }
-        let path = self.run_dir(run_id)?.join("video").join(segment_name);
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!(
-                "video segment '{segment_name}' not found for run '{run_id}'"
-            ))
+        let run_dir = self.run_dir(run_id)?;
+        if fs::symlink_metadata(&run_dir).map_or(true, |m| m.file_type().is_symlink()) {
+            return Err(format!("invalid run directory for '{run_id}'"));
         }
+        let expected_rel = format!("video/{segment_name}");
+        let indexed = load_video_segments(&run_dir)
+            .into_iter()
+            .any(|seg| seg.path == expected_rel);
+        if !indexed {
+            return Err(format!(
+                "video segment '{segment_name}' not found for run '{run_id}'"
+            ));
+        }
+        let video_dir = run_dir.join("video");
+        let video_dir_meta = fs::symlink_metadata(&video_dir)
+            .map_err(|_| format!("video segment '{segment_name}' not found for run '{run_id}'"))?;
+        if video_dir_meta.file_type().is_symlink() || !video_dir_meta.is_dir() {
+            return Err(format!("invalid video directory for run '{run_id}'"));
+        }
+        let path = video_dir.join(segment_name);
+        let file_meta = fs::symlink_metadata(&path)
+            .map_err(|_| format!("video segment '{segment_name}' not found for run '{run_id}'"))?;
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            return Err(format!("invalid video segment '{segment_name}'"));
+        }
+        Ok(path)
     }
 
     pub async fn add_note(&self, run_id: &str, req: AddNoteRequest) -> Result<RunMetadata, String> {
@@ -623,14 +711,22 @@ impl RunRecorder {
 }
 
 fn refresh_review(dir: PathBuf) {
-    tokio::task::spawn_blocking(move || match pmttm_review::generate(&dir, None) {
+    tokio::task::spawn_blocking(move || run_refresh_review(&dir));
+}
+
+async fn refresh_review_async(dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || run_refresh_review(&dir)).await;
+}
+
+fn run_refresh_review(dir: &Path) {
+    match pmttm_review::generate(dir, None) {
         Ok(report) => {
             for message in report.warnings {
                 warn!(run_id = %report.id, %message, "print review warning");
             }
         }
         Err(e) => warn!(error = %e, dir = %dir.display(), "could not build print review"),
-    });
+    }
 }
 
 fn save_frame(dir: &Path, idx: u64, frame: &FrameData) -> std::io::Result<()> {
@@ -789,36 +885,37 @@ fn format_utc_stamp() -> String {
 async fn stitch_timelapse(run_dir: &Path) -> bool {
     let out = run_dir.join("timelapse.mp4");
     let pattern = run_dir.join("frames/frame_%06d.jpg");
-    let output = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-framerate",
-            &pmttm_core::TIMELAPSE_FPS.to_string(),
-            "-i",
-        ])
-        .arg(&pattern)
-        .args([
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "24",
-            "-movflags",
-            "+faststart",
-            "-y",
-        ])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-framerate",
+        &pmttm_core::TIMELAPSE_FPS.to_string(),
+        "-i",
+    ])
+    .arg(&pattern)
+    .args([
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "24",
+        "-movflags",
+        "+faststart",
+        "-y",
+    ])
+    .arg(&out)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let output = cmd.output().await;
     match output {
         Ok(res) if res.status.success() => true,
         Ok(res) => {
