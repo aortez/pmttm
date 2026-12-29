@@ -104,6 +104,10 @@ pub struct ActiveRecording {
     pub started_at_ms: i64,
     pub frame_count: u64,
     pub sample_count: u64,
+    #[serde(default)]
+    pub video_recording: bool,
+    #[serde(default)]
+    pub video_segments: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -202,6 +206,27 @@ pub struct FrameTime {
     pub timestamp_ms: i64,
 }
 
+/// One row in video.ndjson describing a stall-resilient normal-speed MP4 segment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoSegment {
+    /// Relative path inside the run directory, e.g. `"video/segment_001.mp4"`.
+    pub path: String,
+    /// Wall-clock timestamp (Unix ms) of the first frame in this segment.
+    pub started_at_ms: i64,
+    /// Wall-clock timestamp (Unix ms) of the end of this segment.
+    pub ended_at_ms: i64,
+    /// Nominal playback duration in seconds (`frame_count / fps`).
+    pub duration_s: f64,
+    /// Encoded frame rate of this segment.
+    pub fps: u32,
+    /// Total frames written into the segment (including short jitter fills).
+    pub frame_count: u64,
+    /// Distinct fresh camera frames received during this segment.
+    pub source_frame_count: u64,
+    /// Why this segment closed (`"print_ended"`, `"camera_stall"`, `"encoder_error"`, etc.).
+    pub end_reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunNote {
     pub timestamp_ms: i64,
@@ -225,6 +250,10 @@ pub struct RunMetadata {
     pub frame_count: u64,
     pub sample_count: u64,
     pub timelapse_ready: bool,
+    #[serde(default)]
+    pub video_ready: bool,
+    #[serde(default)]
+    pub video_segments: u32,
     pub rating: Option<u8>,
     pub notes: Vec<RunNote>,
 }
@@ -238,6 +267,8 @@ pub struct RunListResponse {
 pub struct RunDetailResponse {
     pub run: RunMetadata,
     pub frames: Vec<String>,
+    #[serde(default)]
+    pub video_segments: Vec<VideoSegment>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

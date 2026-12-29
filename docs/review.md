@@ -111,10 +111,15 @@ already been placed in an `assets/` directory inside the run.
   files inside the run. Supported image formats are JPEG, PNG, WebP, GIF and SVG.
   SVG diagrams display as images. Browser playback depends on the codecs in
   your MP4 or WebM. Web links use HTTP or HTTPS and open only when selected.
-- `at_s` and `start_s` are seconds after `run.started_at_ms`. For additional
-  real-time video, supply the measured `duration_s` and give each continuous
-  recording its own clip. Gaps can fall back to the closest photo. Additional
-  cameras and continuous video require a separate recording process.
+- `at_s` and `start_s` are seconds after `run.started_at_ms`. `pmttmd` can record
+  stall-resilient normal-speed video directly with `--record-video` (or
+  `PMTTM_RECORD_VIDEO=true`, optional `--record-video-fps` and
+  `--record-video-stall-secs`), writing `video/segment_NNN.mp4` and
+  `video.ndjson`; those segments and any camera stall gap markers are added to
+  the review automatically. For additional cameras or external clips, supply the
+  measured `duration_s` and give each continuous recording its own clip entry.
+  Gaps temporarily fall back to the closest photo while preserving your video
+  selection across the gap.
 
 ## Reading and sharing a review
 

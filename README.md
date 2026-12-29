@@ -20,10 +20,12 @@ cargo build --release --workspace
 cargo run -p pmttmd -- --mock --data-dir /tmp/pmttm-mock
 
 # Run against a live printer (reads PrusaLink API key from ~/.config/prusa/prusalink)
+# Optional flags: --record-video (normal-speed MP4 segments), --metrics-bind (Buddy UDP metrics)
 pmttmd \
   --printer-url http://prusalink.local \
   --camera-rtsp rtsp://camera.local:554/live \
-  --metrics-bind 0.0.0.0:8514   # optional: Buddy UDP metrics (filament sensors, X/Y/Z)
+  --record-video \
+  --metrics-bind 0.0.0.0:8514
 
 # Launch the desktop workbench (connects to http://127.0.0.1:7431)
 pmttm-desktop --chat-closed              # monitor without loading a chat model

@@ -175,3 +175,55 @@ fn linked_files_cannot_escape_the_run() {
     assert!(set_content(&dir, "abort", b"{}").is_err());
     assert!(!tmp.path().join("abort.json").exists());
 }
+
+#[test]
+fn recorded_video_segments_render_stall_gap_markers_and_embed_cleanly() {
+    let tmp = tempdir().unwrap();
+    let dir = recording(tmp.path(), "vidrun", 10_000);
+    let mut meta: Value = serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+    meta["ended_at_ms"] = json!(70_000);
+    meta["duration_s"] = json!(60);
+    meta["video_ready"] = json!(true);
+    meta["video_segments"] = json!(2);
+    fs::write(dir.join("run.json"), meta.to_string()).unwrap();
+
+    fs::create_dir_all(dir.join("video")).unwrap();
+    fs::write(dir.join("video/segment_001.mp4"), b"mp4-seg-1").unwrap();
+    fs::write(dir.join("video/segment_002.mp4"), b"mp4-seg-2").unwrap();
+    fs::write(
+        dir.join("video.ndjson"),
+        concat!(
+            "{\"path\":\"video/segment_001.mp4\",\"started_at_ms\":10000,\"ended_at_ms\":20000,\"duration_s\":10.0,\"fps\":5,\"frame_count\":50,\"source_frame_count\":50,\"end_reason\":\"camera_stall\"}\n",
+            "{\"path\":\"video/segment_002.mp4\",\"started_at_ms\":40000,\"ended_at_ms\":70000,\"duration_s\":30.0,\"fps\":5,\"frame_count\":150,\"source_frame_count\":150,\"end_reason\":\"print_ended\"}\n"
+        ),
+    )
+    .unwrap();
+
+    let local = generate(&dir, None).unwrap();
+    assert!(local.warnings.is_empty());
+    let html = fs::read_to_string(&local.path).unwrap();
+    let page = payload(&html);
+    assert_eq!(page["videos"].as_array().unwrap().len(), 2);
+    assert_eq!(page["videos"][0]["label"], "Video 1");
+    assert_eq!(page["videos"][0]["start_s"], 0.0);
+    assert_eq!(page["videos"][0]["duration_s"], 10.0);
+    assert_eq!(page["videos"][1]["label"], "Video 2");
+    assert_eq!(page["videos"][1]["start_s"], 30.0);
+    assert_eq!(page["videos"][1]["duration_s"], 30.0);
+
+    let markers = page["video_markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["label"], "Camera gap");
+    assert_eq!(markers[0]["at_s"], 10.0);
+    assert!(markers[0]["text"].as_str().unwrap().contains("20.0 s"));
+
+    let export = tmp.path().join("portable-video.html");
+    generate(&dir, Some(&export)).unwrap();
+    let exported = fs::read_to_string(&export).unwrap();
+    assert_eq!(
+        exported
+            .matches(r#"<script type="application/octet-stream""#)
+            .count(),
+        2
+    );
+}

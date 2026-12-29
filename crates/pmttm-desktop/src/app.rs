@@ -266,6 +266,7 @@ impl PmttmApp {
         self.selected_run = runs.first().cloned().map(|run| RunDetailResponse {
             run,
             frames: Vec::new(),
+            video_segments: Vec::new(),
         });
         self.runs = runs;
     }

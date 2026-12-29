@@ -16,7 +16,9 @@ use pmttm_core::{
     UploadResponse,
 };
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, SeekFrom};
+use tokio::sync::{RwLock, watch};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
@@ -36,6 +38,7 @@ pub struct AppState {
     pub recorder: Arc<RunRecorder>,
     pub safety: RwLock<SafetyState>,
     pub latest: RwLock<CachedPoll>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -61,6 +64,7 @@ impl AppState {
         recorder: Arc<RunRecorder>,
         metrics: Arc<MetricsHub>,
     ) -> Arc<Self> {
+        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             backend,
             camera,
@@ -68,7 +72,16 @@ impl AppState {
             recorder,
             safety: RwLock::new(SafetyState::default()),
             latest: RwLock::new(CachedPoll::default()),
+            shutdown_tx,
         })
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub async fn refresh_poll(self: &Arc<Self>) -> Result<PrinterPoll, BackendError> {
@@ -94,14 +107,25 @@ impl AppState {
         }
     }
 
-    pub fn spawn_poller(self: Arc<Self>, interval: Duration) {
+    pub fn spawn_poller(self: Arc<Self>, interval: Duration) -> JoinHandle<()> {
+        let mut shutdown_rx = self.subscribe_shutdown();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
-                let _ = self.refresh_poll().await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let _ = self.refresh_poll().await;
+                    }
+                }
             }
-        });
+        })
     }
 }
 
@@ -128,6 +152,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/runs/{id}/telemetry", get(get_run_telemetry))
         .route("/api/v1/runs/{id}/frames/{frame}", get(get_run_frame))
         .route("/api/v1/runs/{id}/timelapse.mp4", get(get_run_timelapse))
+        .route("/api/v1/runs/{id}/video/{segment}", get(get_run_video))
         .route("/api/v1/runs/{id}/notes", post(post_run_note))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -514,11 +539,23 @@ async fn get_snapshot(State(state): State<Arc<AppState>>) -> Response {
 
 async fn get_mjpeg(State(state): State<Arc<AppState>>) -> Response {
     let mut rx = state.camera.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
     let camera = Arc::clone(&state.camera);
     let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
 
     tokio::spawn(async move {
-        while let Ok(frame) = rx.recv().await {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let frame = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = rx.recv() => match res {
+                    Ok(frame) => frame,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            };
             camera.touch_demand();
             let header_part = format!(
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
@@ -587,6 +624,146 @@ async fn get_run_timelapse(State(state): State<Arc<AppState>>, Path(id): Path<St
         Ok(bytes) => ([(header::CONTENT_TYPE, "video/mp4")], bytes).into_response(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_run_video(
+    State(state): State<Arc<AppState>>,
+    Path((id, segment)): Path<(String, String)>,
+    req_headers: HeaderMap,
+) -> Response {
+    let path = match state.recorder.video_segment_path(&id, &segment) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::NOT_FOUND, msg),
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let total_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut status = StatusCode::OK;
+    let mut start = 0u64;
+    let mut remaining = total_len;
+    let mut content_range: Option<String> = None;
+
+    if let Some(raw_range) = req_headers.get(header::RANGE) {
+        let Ok(range_str) = raw_range.to_str() else {
+            return unsatisfiable_range(total_len);
+        };
+        match parse_single_byte_range(range_str, total_len) {
+            Some((range_start, range_end)) => {
+                start = range_start;
+                remaining = range_end - range_start + 1;
+                status = StatusCode::PARTIAL_CONTENT;
+                content_range = Some(format!("bytes {range_start}-{range_end}/{total_len}"));
+            }
+            None => return unsatisfiable_range(total_len),
+        }
+    }
+
+    if start > 0
+        && let Err(e) = file.seek(SeekFrom::Start(start)).await
+    {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut left = remaining;
+        while left > 0 {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let to_read = (buf.len() as u64).min(left) as usize;
+            let read_res = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = file.read(&mut buf[..to_read]) => res,
+            };
+            match read_res {
+                Ok(0) => break,
+                Ok(n) => {
+                    left = left.saturating_sub(n as u64);
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "video/mp4".parse().unwrap());
+    headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    if let Ok(val) = remaining.to_string().parse() {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if let Some(cr) = content_range
+        && let Ok(val) = cr.parse()
+    {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    (
+        status,
+        headers,
+        Body::from_stream(ReceiverStream::new(stream_rx)),
+    )
+        .into_response()
+}
+
+fn unsatisfiable_range(total_len: u64) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    if let Ok(val) = format!("bytes */{total_len}").parse() {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response()
+}
+
+fn parse_single_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
 }
 
 async fn post_run_note(

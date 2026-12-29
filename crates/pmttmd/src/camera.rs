@@ -8,11 +8,12 @@ use pmttm_core::CameraStatus;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Minimal valid 1x1 gray JPEG used in `--mock` mode so downstream JPEG/ffmpeg
 /// pipelines receive genuine JPEG payloads without extra imaging dependencies.
-const MOCK_JPEG: &[u8] = &[
+pub(crate) const MOCK_JPEG: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
     0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
     0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
@@ -30,6 +31,7 @@ const MOCK_JPEG: &[u8] = &[
 pub struct FrameData {
     pub seq: u64,
     pub captured_at_ms: i64,
+    pub captured_at: Instant,
     pub bytes: Bytes,
 }
 
@@ -89,8 +91,23 @@ impl CameraHub {
         self.wake.notify_one();
     }
 
+    pub fn is_configured(&self) -> bool {
+        !matches!(self.source, CameraSource::Disabled)
+    }
+
+    pub fn configured_fps(&self) -> u32 {
+        match self.source {
+            CameraSource::Rtsp { fps, .. } | CameraSource::Mock { fps } => fps,
+            CameraSource::Disabled => 0,
+        }
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.streaming.load(Ordering::SeqCst)
+    }
+
+    pub async fn latest_frame(&self) -> Option<FrameData> {
+        self.latest.read().await.clone()
     }
 
     pub async fn status(&self) -> CameraStatus {
@@ -162,14 +179,34 @@ impl CameraHub {
     }
 
     async fn publish(&self, bytes: Bytes) {
+        self.publish_at(now_ms(), Instant::now(), bytes).await;
+    }
+
+    async fn publish_at(&self, captured_at_ms: i64, captured_at: Instant, bytes: Bytes) {
         let frame = FrameData {
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            captured_at_ms: now_ms(),
+            captured_at_ms,
+            captured_at,
             bytes,
         };
         *self.latest.write().await = Some(frame.clone());
         *self.last_error.write().await = None;
         let _ = self.tx.send(frame);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn publish_for_test(&self, bytes: Bytes) {
+        self.publish(bytes).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn publish_at_for_test(
+        &self,
+        captured_at_ms: i64,
+        captured_at: Instant,
+        bytes: Bytes,
+    ) {
+        self.publish_at(captured_at_ms, captured_at, bytes).await;
     }
 
     async fn run_worker(self: Arc<Self>) {

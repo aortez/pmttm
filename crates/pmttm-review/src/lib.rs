@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use pmttm_core::{FrameTime, RunMetadata, TIMELAPSE_FPS, TelemetryPoint};
+use pmttm_core::{FrameTime, RunMetadata, TIMELAPSE_FPS, TelemetryPoint, VideoSegment};
 use serde::{Serialize, de::DeserializeOwned};
 
 use content::Content;
@@ -30,6 +30,8 @@ struct Review {
     frames: Vec<Frame>,
     estimated_times: bool,
     timelapse_fps: Option<u32>,
+    videos: Vec<RecordedVideo>,
+    video_markers: Vec<VideoMarker>,
     content: Content,
     warnings: Vec<String>,
 }
@@ -38,6 +40,25 @@ struct Review {
 struct Frame {
     path: String,
     at_s: f64,
+}
+
+#[derive(Serialize)]
+struct RecordedVideo {
+    label: String,
+    path: String,
+    caption: String,
+    start_s: f64,
+    duration_s: f64,
+    fps: u32,
+    frame_count: u64,
+    end_reason: String,
+}
+
+#[derive(Serialize)]
+struct VideoMarker {
+    at_s: f64,
+    label: String,
+    text: String,
 }
 
 fn invalid(message: impl ToString) -> Error {
@@ -229,6 +250,100 @@ impl Review {
         } else {
             None
         };
+
+        let end = run.ended_at_ms.unwrap_or(i64::MAX).max(run.started_at_ms);
+        let mut raw_videos = records::<VideoSegment>(dir, "video.ndjson", &mut warnings)?;
+        raw_videos.sort_by_key(|v| v.started_at_ms);
+        let mut valid_segments = Vec::new();
+        for seg in raw_videos {
+            if !seg.duration_s.is_finite() || seg.duration_s <= 0.0 {
+                warnings.push(format!(
+                    "Skipped video segment '{}' with invalid duration.",
+                    seg.path
+                ));
+                continue;
+            }
+            match asset(dir, &seg.path, "video/") {
+                Ok(_) => valid_segments.push(seg),
+                Err(e) => warnings.push(e.to_string()),
+            }
+        }
+        let multi_video = valid_segments.len() > 1;
+        let videos: Vec<RecordedVideo> = valid_segments
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                let label = if multi_video {
+                    format!("Video {}", i + 1)
+                } else {
+                    "Video".to_owned()
+                };
+                let start_s = seg
+                    .started_at_ms
+                    .clamp(run.started_at_ms, end)
+                    .saturating_sub(run.started_at_ms) as f64
+                    / 1000.0;
+                let mut caption = format!("{} fps · {} frames", seg.fps, seg.frame_count);
+                if seg.end_reason == "camera_stall" {
+                    caption.push_str(" · closed on camera stall");
+                }
+                RecordedVideo {
+                    label,
+                    path: seg.path.clone(),
+                    caption,
+                    start_s,
+                    duration_s: seg.duration_s,
+                    fps: seg.fps,
+                    frame_count: seg.frame_count,
+                    end_reason: seg.end_reason.clone(),
+                }
+            })
+            .collect();
+
+        let mut video_markers = Vec::new();
+        for pair in valid_segments.windows(2).enumerate() {
+            let (i, win) = pair;
+            let (prev, next) = (&win[0], &win[1]);
+            let gap_ms = next.started_at_ms.saturating_sub(prev.ended_at_ms);
+            if prev.end_reason == "camera_stall" || gap_ms >= 2_000 {
+                let at_s = prev
+                    .ended_at_ms
+                    .clamp(run.started_at_ms, end)
+                    .saturating_sub(run.started_at_ms) as f64
+                    / 1000.0;
+                let gap_s = (gap_ms.max(0) as f64) / 1000.0;
+                video_markers.push(VideoMarker {
+                    at_s,
+                    label: "Camera gap".to_owned(),
+                    text: format!(
+                        "Camera feed stalled for {:.1} s between {} and {}.",
+                        gap_s,
+                        videos[i].label,
+                        videos[i + 1].label
+                    ),
+                });
+            }
+        }
+        if let Some(last) = valid_segments.last()
+            && last.end_reason == "camera_stall"
+            && let Some(run_end) = run.ended_at_ms
+            && run_end.saturating_sub(last.ended_at_ms) >= 2_000
+        {
+            let at_s = last
+                .ended_at_ms
+                .clamp(run.started_at_ms, end)
+                .saturating_sub(run.started_at_ms) as f64
+                / 1000.0;
+            let last_label = videos.last().map(|v| v.label.as_str()).unwrap_or("Video");
+            video_markers.push(VideoMarker {
+                at_s,
+                label: "Camera gap".to_owned(),
+                text: format!(
+                    "Camera feed stalled at the end of {last_label} and did not resume before the run ended."
+                ),
+            });
+        }
+
         let content = Content::load(dir, &mut warnings)?;
         Ok(Self {
             run,
@@ -236,6 +351,8 @@ impl Review {
             frames,
             estimated_times,
             timelapse_fps,
+            videos,
+            video_markers,
             content,
             warnings,
         })
