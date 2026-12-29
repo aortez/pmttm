@@ -141,6 +141,7 @@ impl ChatDock {
                 initial_motion_mode: MotionMode::ReadOnly,
                 ..Default::default()
             },
+            spacewars: Default::default(),
             extra_args: vec!["--pmttm-url".into(), daemon_url.to_owned()],
             show_close_button: false,
         };
@@ -188,6 +189,7 @@ impl ChatDock {
                 initial_motion_mode: MotionMode::ReadOnly,
                 ..Default::default()
             },
+            spacewars: Default::default(),
             extra_args: vec!["--pmttm-url".into(), daemon_url.to_owned()],
             show_close_button: false,
         };
@@ -207,24 +209,10 @@ impl ChatDock {
         let mut want_disconnect = false;
         let mut want_hide = false;
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("OPERATOR CHAT")
-                    .font(FontId::monospace(11.0))
-                    .color(self.theme.teal)
-                    .strong(),
-            );
-            if let Some(target) = &self.active_target_label {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("· {target}"))
-                            .font(FontId::monospace(10.5))
-                            .color(Color32::from_rgb(156, 176, 194)),
-                    )
-                    .truncate(),
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
                 if ui
                     .small_button("Hide")
                     .on_hover_text("Collapse the chat drawer without dropping the model hold")
@@ -247,8 +235,26 @@ impl ChatDock {
                 {
                     want_disconnect = true;
                 }
-            });
-        });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("OPERATOR CHAT")
+                            .font(FontId::monospace(11.0))
+                            .color(self.theme.teal)
+                            .strong(),
+                    );
+                    if let Some(target) = &self.active_target_label {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("· {target}"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(Color32::from_rgb(156, 176, 194)),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            },
+        );
 
         ui.add_space(6.0);
         ui.separator();
