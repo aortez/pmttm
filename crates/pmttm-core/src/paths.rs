@@ -3,6 +3,8 @@ use std::path::PathBuf;
 pub const DEFAULT_BIND: &str = "127.0.0.1:7431";
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7431";
 pub const DEFAULT_PRINTER_URL: &str = "http://prusalink.local";
+/// Maximum upload payload size accepted by `pmttmd` (`POST /api/v1/files/upload`).
+pub const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
 pub fn default_data_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {

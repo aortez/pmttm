@@ -34,7 +34,7 @@ use crate::metrics::MetricsHub;
 use crate::recorder::{INSPECT_BED_FILENAME, RunRecorder};
 
 const BED_CLEAR_TTL_MS: i64 = 15 * 60 * 1000;
-const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = pmttm_core::MAX_UPLOAD_BYTES as usize;
 /// Maximum age of the latest successful printer poll considered fresh enough
 /// for automated vision intervention.
 const FRESH_POLL_MAX_AGE_MS: i64 = 15_000;

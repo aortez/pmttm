@@ -24,7 +24,8 @@ Local Rust companion stack for the Original Prusa CORE One+ (PrusaLink + Buddy3D
   - Read-only tools: `get_status`, `look` (returns live camera JPEG), `list_files`, `list_runs`, `get_run`, `add_run_note`.
   - Confirm-gated / armed tools: `start_print`, `pause_print`, `resume_print`, `stop_print`.
 
-### Future (v2)
-- STL / 3MF → PrusaSlicer CLI slicing pipeline into `.bgcode`.
-- Automated vision anomaly checks (first-layer adhesion, spaghetti/detachment detection) with alert/pause proposals.
-- OpenPrintTag NFC spool telemetry once printer firmware is upgraded to `8.0.0+`.
+### v2 Additions
+- Stall-resilient segmented normal-speed MP4 recording (`--record-video`) with review timeline gap markers.
+- Automated print-health watcher (telemetry + optional periodic VLM checks) with alert UI and opt-in `--auto-pause-on-critical`.
+- STL / 3MF → PrusaSlicer CLI `.bgcode` slicing hook (`pmttm slice` and `pmttm-desktop` **Slice & Upload**).
+- Future: OpenPrintTag NFC spool telemetry once printer firmware is upgraded to `8.0.0+`.

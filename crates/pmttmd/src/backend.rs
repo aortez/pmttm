@@ -391,7 +391,10 @@ impl PrinterBackend for PrusaLinkBackend {
             None => None,
         };
         let url = match &prefix {
-            Some(p) => self.url(&format!("/api/v1/files/usb/{p}")),
+            Some(p) => self.url(&format!(
+                "/api/v1/files/usb/{}",
+                encode_url_path_segments(p)
+            )),
             None => self.url("/api/v1/files/usb"),
         };
         let resp = Self::check_status(
@@ -459,9 +462,10 @@ impl PrinterBackend for PrusaLinkBackend {
         overwrite: bool,
     ) -> Result<String, BackendError> {
         let clean = validate_relative_path(remote_path)?;
+        let encoded = encode_url_path_segments(&clean);
         let mut req = self
             .http
-            .put(self.url(&format!("/api/v1/files/usb/{clean}")))
+            .put(self.url(&format!("/api/v1/files/usb/{encoded}")))
             .header("X-Api-Key", &self.api_key)
             .header("Content-Type", "application/octet-stream")
             .header("Print-After-Upload", "?0")
@@ -475,9 +479,10 @@ impl PrinterBackend for PrusaLinkBackend {
 
     async fn start_print(&self, remote_path: &str) -> Result<(), BackendError> {
         let clean = validate_relative_path(remote_path)?;
+        let encoded = encode_url_path_segments(&clean);
         let resp = self
             .http
-            .post(self.url(&format!("/api/v1/files/usb/{clean}")))
+            .post(self.url(&format!("/api/v1/files/usb/{encoded}")))
             .header("X-Api-Key", &self.api_key)
             .send()
             .await?;
@@ -773,5 +778,42 @@ impl PrinterBackend for MockPrinterBackend {
         st.target_bed = 0.0;
         st.job = None;
         Ok(())
+    }
+}
+
+/// Percent-encode each `/`-delimited path segment using RFC 3986 unreserved
+/// characters so filenames containing `#`, `?`, `%`, or spaces are not
+/// truncated or misinterpreted as URL fragments/queries.
+fn encode_url_path_segments(clean: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(clean.len());
+    for (idx, seg) in clean.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        for &b in seg.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_url_path_segments;
+
+    #[test]
+    fn encodes_reserved_characters_per_segment_while_preserving_slashes() {
+        assert_eq!(
+            encode_url_path_segments("sub/Bracket #2 (100%)?.bgcode"),
+            "sub/Bracket%20%232%20%28100%25%29%3F.bgcode"
+        );
+        assert_eq!(encode_url_path_segments("SPATUL~1.BGC"), "SPATUL~1.BGC");
     }
 }
