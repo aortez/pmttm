@@ -18,7 +18,7 @@ bytes.workspace = true
 clap.workspace = true
 eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-playtime-chat-ui = { git = "https://github.com/aortez/playtime.git", rev = "08be13c75e03a1aeeee9e09ab47f15a28d864265", default-features = false }
+playtime-chat-ui = { git = "https://github.com/aortez/playtime.git", rev = "0c0aa078441562d7f3ad9cd931d3b02a399196f1", default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

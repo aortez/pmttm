@@ -10,8 +10,8 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use pmttm_core::{
-    AddNoteRequest, DEFAULT_DAEMON_URL, FileListResponse, RunDetailResponse, RunMetadata,
-    RunOutcome, SafetyUpdateRequest, StatusResponse, TelemetryPoint, default_data_dir,
+    AddNoteRequest, DEFAULT_DAEMON_URL, FileListResponse, LiveMetrics, RunDetailResponse,
+    RunMetadata, RunOutcome, SafetyUpdateRequest, StatusResponse, TelemetryPoint, default_data_dir,
 };
 
 use crate::chat_dock::{ChatDock, ChatDockConfig, pmttm_chat_theme};
@@ -583,6 +583,11 @@ impl PmttmApp {
             pill(ui, &noz, ORANGE);
             pill(ui, &bed, TEAL);
             pill(ui, &z, INK_SECONDARY);
+            if let Some((label, color, tooltip)) =
+                st.metrics.as_ref().and_then(filament_pill_summary)
+            {
+                pill(ui, &label, color).on_hover_text(tooltip);
+            }
             if let Some(rec) = &st.recording {
                 pill(ui, &format!("REC · {}f", rec.frame_count), ROSE);
             }
@@ -716,7 +721,7 @@ impl PmttmApp {
                     );
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().button_padding = vec2(7.0, 4.0);
                 let toggle = if self.camera_live { "Live: ON" } else { "Live: OFF" };
                 if ui.selectable_label(self.camera_live, toggle).clicked() {
@@ -735,9 +740,28 @@ impl PmttmApp {
                     .clicked()
                 {
                     self.chat.queue_prompt(
-                        "Inspect the current Buddy3D camera view with look and check get_status — tell me if the build plate is clear or how the active print looks."
+                        "Inspect the current Buddy3D camera view with look and check get_status — tell me if the build plate is clear (use inspect_bed if the gantry blocks the center) or how the active print looks."
                             .into(),
                     );
+                }
+
+                let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
+                let ready = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.printer.is_ready_to_start());
+                let inspect_resp = ui
+                    .add_enabled(armed && ready, egui::Button::new("Inspect Bed"))
+                    .on_hover_text(
+                        "Zero-heat XY home & rear-right park to clear the gantry out of camera view (no heating, no Z probe, no recorded run)",
+                    )
+                    .on_disabled_hover_text(if !ready {
+                        "Inspect Bed is only available while the printer is IDLE, FINISHED, or STOPPED"
+                    } else {
+                        "Click Disarmed -> Print Armed in the top bar first to allow gantry motion"
+                    });
+                if inspect_resp.clicked() {
+                    self.send_cmd(UiCommand::InspectBed);
                 }
             });
 
@@ -820,6 +844,16 @@ impl PmttmApp {
                         ))
                         .size(12.0)
                         .color(INK_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                }
+                if let Some(metrics) = &st.metrics
+                    && let Some((summary, color)) = format_metrics_line(metrics)
+                {
+                    ui.label(
+                        RichText::new(summary)
+                            .font(FontId::monospace(10.5))
+                            .color(color),
                     );
                     ui.add_space(6.0);
                 }
@@ -1622,7 +1656,7 @@ fn card_frame() -> egui::Frame {
         .inner_margin(Margin::same(12))
 }
 
-fn pill(ui: &mut Ui, text: &str, color: Color32) {
+fn pill(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(BG_INSET)
         .stroke(Stroke::new(1.0, color.linear_multiply(0.5)))
@@ -1634,7 +1668,123 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
                     .font(FontId::monospace(10.5))
                     .color(color),
             );
-        });
+        })
+        .response
+}
+
+fn filament_pill_summary(metrics: &LiveMetrics) -> Option<(String, Color32, String)> {
+    if metrics.packet_count == 0
+        && metrics.filament_loaded.is_none()
+        && metrics.side_filament_loaded.is_none()
+    {
+        return None;
+    }
+
+    let loaded_name = metrics
+        .loaded_filament
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (label, color) = match (metrics.filament_loaded, metrics.side_filament_loaded) {
+        (Some(true), Some(false)) => ("Fil tail".to_owned(), AMBER),
+        (Some(true), _) => match loaded_name {
+            Some(name) => (format!("Fil {name}"), EMERALD),
+            None => ("Fil OK".to_owned(), EMERALD),
+        },
+        (Some(false), Some(true)) => ("Fil side only".to_owned(), AMBER),
+        (Some(false), _) => ("Fil EMPTY".to_owned(), ROSE),
+        (None, Some(true)) => ("Side fil OK".to_owned(), EMERALD),
+        (None, Some(false)) => ("Side fil EMPTY".to_owned(), ROSE),
+        (None, None) => return None,
+    };
+
+    let fmt_sensor = |loaded: Option<bool>, state: Option<&str>| -> String {
+        match (loaded, state) {
+            (Some(true), Some(st)) => format!("loaded ({st})"),
+            (Some(true), None) => "loaded".to_owned(),
+            (Some(false), Some(st)) => format!("empty ({st})"),
+            (Some(false), None) => "empty".to_owned(),
+            (None, Some(st)) => st.to_owned(),
+            (None, None) => "unknown".to_owned(),
+        }
+    };
+
+    let mut details = vec![
+        format!(
+            "Nextruder sensor: {}",
+            fmt_sensor(
+                metrics.filament_loaded,
+                metrics.filament_sensor_state.as_deref()
+            )
+        ),
+        format!(
+            "Side sensor: {}",
+            fmt_sensor(
+                metrics.side_filament_loaded,
+                metrics.side_filament_sensor_state.as_deref()
+            )
+        ),
+    ];
+    if let Some(name) = loaded_name {
+        details.push(format!("Material: {name}"));
+    }
+    if let Some(loadcell) = metrics.loadcell {
+        details.push(format!("Loadcell: {loadcell:.1}"));
+    }
+    details.push(format!("Buddy UDP packets: {}", metrics.packet_count));
+
+    Some((label, color, details.join("\n")))
+}
+
+fn format_metrics_line(metrics: &LiveMetrics) -> Option<(String, Color32)> {
+    if !metrics.configured && metrics.packet_count == 0 {
+        return None;
+    }
+    if metrics.packet_count == 0
+        && metrics.filament_loaded.is_none()
+        && metrics.side_filament_loaded.is_none()
+    {
+        return Some((
+            "UDP metrics: listening (0 pkts — enable Settings -> Network -> Metrics on printer)"
+                .to_owned(),
+            INK_MUTED,
+        ));
+    }
+
+    let mut parts = Vec::new();
+    if let Some(loaded) = metrics.filament_loaded {
+        let mut text = if loaded {
+            "Filament: loaded".to_owned()
+        } else {
+            "Filament: empty".to_owned()
+        };
+        if let Some(mat) = metrics
+            .loaded_filament
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            text.push_str(&format!(" ({mat})"));
+        }
+        parts.push(text);
+    }
+    if let Some(side) = metrics.side_filament_loaded {
+        parts.push(format!("Side: {}", if side { "loaded" } else { "empty" }));
+    }
+    if let Some(loadcell) = metrics.loadcell {
+        parts.push(format!("Loadcell: {loadcell:.1}"));
+    }
+    parts.push(format!("UDP: {} pkts", metrics.packet_count));
+
+    let color = if metrics.filament_loaded == Some(false) {
+        ROSE
+    } else if metrics.filament_loaded == Some(true) && metrics.side_filament_loaded == Some(false) {
+        AMBER
+    } else {
+        INK_SECONDARY
+    };
+    Some((parts.join(" · "), color))
 }
 
 fn outcome_pill(ui: &mut Ui, outcome: RunOutcome) {
