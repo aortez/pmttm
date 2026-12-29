@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use eframe::egui::Context;
 use pmttm_core::{
-    AddNoteRequest, FileListResponse, PmttmClient, RunDetailResponse, RunMetadata,
-    SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryPoint,
+    AddNoteRequest, FileListResponse, InspectBedRequest, PmttmClient, RunDetailResponse,
+    RunMetadata, SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryPoint,
 };
 
 /// Pause live camera polling when the UI hasn't painted for this long.
@@ -45,6 +45,7 @@ pub enum UiCommand {
         path: String,
         bed_clear: bool,
     },
+    InspectBed,
     Pause,
     Resume,
     Stop,
@@ -286,6 +287,16 @@ impl DaemonWorker {
                                 UiCommand::StartPrint { path, bed_clear } => {
                                     let res = client
                                         .start_print(&StartPrintRequest { path, bed_clear })
+                                        .await
+                                        .map(|a| a.message)
+                                        .map_err(|e| e.to_string());
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
+                                    publish_status(&worker_slots, &ctx, st);
+                                }
+                                UiCommand::InspectBed => {
+                                    let res = client
+                                        .inspect_bed(&InspectBedRequest::default())
                                         .await
                                         .map(|a| a.message)
                                         .map_err(|e| e.to_string());

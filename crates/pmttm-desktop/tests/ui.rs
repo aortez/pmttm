@@ -7,8 +7,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use pmttm_core::{
-    ActiveJob, ActiveRecording, CameraStatus, PrinterStatus, RunMetadata, RunOutcome, SafetyState,
-    StatusResponse, StorageInfo,
+    ActiveJob, ActiveRecording, CameraStatus, LiveMetrics, PrinterStatus, RunMetadata, RunOutcome,
+    SafetyState, StatusResponse, StorageInfo,
 };
 use pmttm_desktop::app::{DesktopConfig, PmttmApp, WorkbenchTab};
 use pmttm_desktop::chat_dock::pmttm_chat_theme;
@@ -301,4 +301,69 @@ fn settings_dialog_and_toggles_persist_and_reload_profile() {
     harness2.state_mut().chat_dock_mut().disconnect();
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn inspect_bed_button_and_filament_telemetry_follow_printer_state() {
+    let mut status = sample_status();
+    status.metrics = Some(LiveMetrics {
+        configured: true,
+        packet_count: 0,
+        ..Default::default()
+    });
+    let mut harness = workbench(status.clone());
+    harness.set_size(vec2(1440.0, 900.0)).run();
+
+    // Disarmed while IDLE: Inspect Bed exists and is disabled; 0-packet metrics show listening hint.
+    let inspect = harness.get_by_label("Inspect Bed");
+    assert!(inspect.accesskit_node().is_disabled());
+    assert!(inspect.rect().right() < harness.get_by_label("USB PRINT FILES").rect().left());
+    assert!(harness.query_by_label("Fil OK").is_none());
+    assert!(harness.query_by_label("Fil EMPTY").is_none());
+
+    // Armed while IDLE with live PLA filament metrics: Inspect Bed enabled + Fil PLA pill visible.
+    status.safety.armed = true;
+    status.metrics = Some(LiveMetrics {
+        configured: true,
+        packet_count: 42,
+        filament_loaded: Some(true),
+        side_filament_loaded: Some(true),
+        loaded_filament: Some("PLA".into()),
+        ..Default::default()
+    });
+    harness.state_mut().set_status_for_test(status.clone());
+    harness.run();
+    assert!(
+        !harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(harness.query_by_label("Fil PLA").is_some());
+
+    // Side sensor empty while Nextruder still holds tail -> Fil tail warning pill.
+    status.metrics.as_mut().unwrap().side_filament_loaded = Some(false);
+    harness.state_mut().set_status_for_test(status.clone());
+    harness.run();
+    assert!(harness.query_by_label("Fil tail").is_some());
+
+    // Both empty while PRINTING -> Fil EMPTY pill and Inspect Bed disabled even when armed.
+    status.printer.state = "PRINTING".into();
+    status.metrics.as_mut().unwrap().filament_loaded = Some(false);
+    harness.state_mut().set_status_for_test(status);
+    harness.run();
+    assert!(harness.query_by_label("Fil EMPTY").is_some());
+    assert!(
+        harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // Narrow viewport (920px): Inspect Bed stays left of USB PRINT FILES.
+    harness.set_size(vec2(920.0, 620.0)).run();
+    assert!(
+        harness.get_by_label("Inspect Bed").rect().right()
+            < harness.get_by_label("USB PRINT FILES").rect().left()
+    );
 }
