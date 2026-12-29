@@ -10,8 +10,9 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use pmttm_core::{
-    AddNoteRequest, DEFAULT_DAEMON_URL, FileListResponse, LiveMetrics, RunDetailResponse,
-    RunMetadata, RunOutcome, SafetyUpdateRequest, StatusResponse, TelemetryPoint, default_data_dir,
+    AddNoteRequest, AlertSeverity, DEFAULT_DAEMON_URL, FileListResponse, LiveMetrics,
+    RunDetailResponse, RunMetadata, RunOutcome, SafetyUpdateRequest, StatusResponse,
+    TelemetryPoint, default_data_dir,
 };
 
 use crate::chat_dock::{ChatDock, ChatDockConfig, pmttm_chat_theme};
@@ -267,6 +268,7 @@ impl PmttmApp {
             run,
             frames: Vec::new(),
             video_segments: Vec::new(),
+            alerts: Vec::new(),
         });
         self.runs = runs;
     }
@@ -478,6 +480,68 @@ impl PmttmApp {
             },
         );
 
+        if let Some(alert) = self.status.as_ref().and_then(|s| {
+            s.health
+                .as_ref()
+                .and_then(|h| h.active_alerts.iter().find(|a| !a.acknowledged).cloned())
+        }) {
+            ui.add_space(4.0);
+            let accent = match alert.severity {
+                AlertSeverity::Critical => ROSE,
+                AlertSeverity::Warning => AMBER,
+                AlertSeverity::Info => TEAL,
+            };
+            let tag = match alert.severity {
+                AlertSeverity::Critical => "CRITICAL",
+                AlertSeverity::Warning => "WARNING",
+                AlertSeverity::Info => "NOTICE",
+            };
+            egui::Frame::new()
+                .fill(BG_INSET)
+                .stroke(Stroke::new(1.0, accent.linear_multiply(0.75)))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), ui.spacing().interact_size.y),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui.small_button("Acknowledge").clicked() {
+                                self.send_cmd(UiCommand::AckAlert(alert.id.clone()));
+                            }
+                            if ui
+                                .small_button("Ask Chat")
+                                .on_hover_text(
+                                    "Send this health alert to Operator Chat for inspection",
+                                )
+                                .clicked()
+                            {
+                                self.chat.queue_prompt(format!(
+                                    "A print-health alert fired ({tag} · {}): {}. Inspect the live Buddy3D camera with look and check get_status to advise whether to pause or continue.",
+                                    alert.kind, alert.message
+                                ));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(tag)
+                                        .font(FontId::monospace(10.5))
+                                        .strong()
+                                        .color(accent),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&alert.message)
+                                            .size(11.5)
+                                            .color(INK_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        },
+                    );
+                });
+        }
+
         if let Some(err) = &self.status_error {
             ui.add_space(4.0);
             ui.label(
@@ -591,6 +655,25 @@ impl PmttmApp {
             }
             if let Some(rec) = &st.recording {
                 pill(ui, &format!("REC · {}f", rec.frame_count), ROSE);
+            }
+            if let Some(h) = &st.health {
+                let unacked: Vec<_> = h.active_alerts.iter().filter(|a| !a.acknowledged).collect();
+                if !unacked.is_empty() {
+                    let has_crit = unacked
+                        .iter()
+                        .any(|a| a.severity == AlertSeverity::Critical);
+                    let label = if unacked.len() == 1 {
+                        "1 ALERT".to_owned()
+                    } else {
+                        format!("{} ALERTS", unacked.len())
+                    };
+                    let tip = unacked
+                        .iter()
+                        .map(|a| format!("[{:?}] {}", a.severity, a.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    pill(ui, &label, if has_crit { ROSE } else { AMBER }).on_hover_text(tip);
+                }
             }
         }
     }
@@ -856,6 +939,38 @@ impl PmttmApp {
                             .font(FontId::monospace(10.5))
                             .color(color),
                     );
+                    ui.add_space(6.0);
+                }
+                if let Some(health) = &st.health
+                    && health.vision_configured
+                {
+                    let vision_summary = match &health.last_vision_check {
+                        Some(v) => format!(
+                            "Vision check: {} ({}, {:.0}%) — {}",
+                            v.status,
+                            v.issue,
+                            v.confidence * 100.0,
+                            v.summary
+                        ),
+                        None => "Vision watcher: ready (periodic during active prints)".to_owned(),
+                    };
+                    let mut run_check = false;
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Check Print").clicked() {
+                            run_check = true;
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(vision_summary)
+                                    .font(FontId::monospace(10.5))
+                                    .color(INK_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    if run_check {
+                        self.send_cmd(UiCommand::RunVisionCheck);
+                    }
                     ui.add_space(6.0);
                 }
             }

@@ -19,12 +19,14 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, SeekFrom};
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
 use crate::backend::{BackendError, PrinterBackend, PrinterPoll};
 use crate::camera::{CameraHub, now_ms};
+use crate::health::{HealthAction, HealthWatchConfig, HealthWatcher};
 use crate::metrics::MetricsHub;
 use crate::recorder::{INSPECT_BED_FILENAME, RunRecorder};
 
@@ -35,6 +37,7 @@ pub struct AppState {
     pub backend: Arc<dyn PrinterBackend>,
     pub camera: Arc<CameraHub>,
     pub metrics: Arc<MetricsHub>,
+    pub health: Arc<HealthWatcher>,
     pub recorder: Arc<RunRecorder>,
     pub safety: RwLock<SafetyState>,
     pub latest: RwLock<CachedPoll>,
@@ -64,11 +67,25 @@ impl AppState {
         recorder: Arc<RunRecorder>,
         metrics: Arc<MetricsHub>,
     ) -> Arc<Self> {
+        let health = Arc::new(
+            HealthWatcher::new(HealthWatchConfig::default()).expect("default health watcher"),
+        );
+        Self::with_all(backend, camera, recorder, metrics, health)
+    }
+
+    pub fn with_all(
+        backend: Arc<dyn PrinterBackend>,
+        camera: Arc<CameraHub>,
+        recorder: Arc<RunRecorder>,
+        metrics: Arc<MetricsHub>,
+        health: Arc<HealthWatcher>,
+    ) -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             backend,
             camera,
             metrics,
+            health,
             recorder,
             safety: RwLock::new(SafetyState::default()),
             latest: RwLock::new(CachedPoll::default()),
@@ -89,11 +106,23 @@ impl AppState {
         match self.backend.poll().await {
             Ok(poll) => {
                 self.recorder.on_poll(&poll, &self.camera).await;
-                let mut guard = self.latest.write().await;
-                guard.timestamp_ms = now;
-                guard.reachable = true;
-                guard.last_error = None;
-                guard.poll = Some(poll.clone());
+                let cam_status = self.camera.status().await;
+                let metrics = self.metrics.snapshot();
+                let actions = self
+                    .health
+                    .evaluate_poll(&poll, &cam_status, metrics.as_ref())
+                    .await;
+                if !poll.printer.is_active_print() {
+                    self.health.clear_vision_run_state().await;
+                }
+                {
+                    let mut guard = self.latest.write().await;
+                    guard.timestamp_ms = now;
+                    guard.reachable = true;
+                    guard.last_error = None;
+                    guard.poll = Some(poll.clone());
+                }
+                self.apply_health_actions(actions, Some(&poll)).await;
                 Ok(poll)
             }
             Err(err) => {
@@ -105,6 +134,121 @@ impl AppState {
                 Err(err)
             }
         }
+    }
+
+    pub async fn apply_health_actions(
+        self: &Arc<Self>,
+        actions: Vec<HealthAction>,
+        poll: Option<&PrinterPoll>,
+    ) {
+        for action in actions {
+            match action {
+                HealthAction::RecordAlert(alert) => {
+                    warn!(
+                        alert_id = %alert.id,
+                        kind = %alert.kind,
+                        severity = ?alert.severity,
+                        message = %alert.message,
+                        "print health alert raised"
+                    );
+                    self.recorder.record_alert(&alert).await;
+                }
+                HealthAction::AutoPause { alert_id, reason } => {
+                    let job_id = poll
+                        .filter(|p| p.printer.normalized_state() == "PRINTING")
+                        .and_then(|p| p.job.as_ref().map(|j| j.id));
+                    if let Some(job_id) = job_id {
+                        match self.backend.pause_job(job_id).await {
+                            Ok(()) => {
+                                warn!(
+                                    job_id,
+                                    alert_id = %alert_id,
+                                    reason = %reason,
+                                    "auto-paused active print on critical health alert"
+                                );
+                                if let Some(rec) = self.recorder.active_summary().await {
+                                    let _ = self
+                                        .recorder
+                                        .add_note(
+                                            &rec.run_id,
+                                            AddNoteRequest {
+                                                author: Some("pmttm-health".into()),
+                                                text: format!(
+                                                    "Auto-paused print ({alert_id}): {reason}"
+                                                ),
+                                                outcome: None,
+                                                rating: None,
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    job_id,
+                                    alert_id = %alert_id,
+                                    error = %err,
+                                    "auto-pause on critical health alert failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn spawn_vision_watcher(self: Arc<Self>) -> JoinHandle<()> {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        tokio::spawn(async move {
+            if self.health.config().vision.is_none() {
+                return;
+            }
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let poll = self.latest.read().await.poll.clone();
+                        let Some(poll) = poll else { continue };
+                        if !self
+                            .health
+                            .should_run_periodic_vision(&poll, Instant::now())
+                            .await
+                        {
+                            continue;
+                        }
+                        let run_id = self
+                            .recorder
+                            .active_summary()
+                            .await
+                            .map(|r| r.run_id);
+                        let res = tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            out = self.health.run_vision_check(
+                                &self.camera,
+                                Some(&poll),
+                                run_id.as_deref(),
+                            ) => out,
+                        };
+                        match res {
+                            Ok((_summary, actions)) => {
+                                self.apply_health_actions(actions, Some(&poll)).await;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "periodic vision health check failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn spawn_poller(self: Arc<Self>, interval: Duration) -> JoinHandle<()> {
@@ -154,6 +298,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/runs/{id}/timelapse.mp4", get(get_run_timelapse))
         .route("/api/v1/runs/{id}/video/{segment}", get(get_run_video))
         .route("/api/v1/runs/{id}/notes", post(post_run_note))
+        .route("/api/v1/alerts/{id}/ack", post(post_ack_alert))
+        .route("/api/v1/health-check", post(post_health_check))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -224,6 +370,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         recording,
         safety,
         metrics: state.metrics.snapshot(),
+        health: Some(state.health.status().await),
     })
 }
 
@@ -781,5 +928,38 @@ async fn post_run_note(
             };
             api_error(status, msg)
         }
+    }
+}
+
+async fn post_ack_alert(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.health.ack_alert(&id).await {
+        Ok(alert) => Json(ActionResponse {
+            ok: true,
+            message: format!("acknowledged alert {}", alert.id),
+        })
+        .into_response(),
+        Err(msg) => api_error(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+async fn post_health_check(State(state): State<Arc<AppState>>) -> Response {
+    if state.health.config().vision.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "vision health check is not configured (set --vision-check-url and --vision-check-model)",
+        );
+    }
+    let poll = state.latest.read().await.poll.clone();
+    let run_id = state.recorder.active_summary().await.map(|r| r.run_id);
+    match state
+        .health
+        .run_vision_check(&state.camera, poll.as_ref(), run_id.as_deref())
+        .await
+    {
+        Ok((summary, actions)) => {
+            state.apply_health_actions(actions, poll.as_ref()).await;
+            Json(summary).into_response()
+        }
+        Err(msg) => api_error(StatusCode::SERVICE_UNAVAILABLE, msg),
     }
 }

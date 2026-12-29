@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pmttm_core::{
-    ActiveRecording, AddNoteRequest, RunDetailResponse, RunMetadata, RunNote, RunOutcome,
-    TelemetryPoint, sanitize_slug,
+    ActiveRecording, AddNoteRequest, HealthAlert, RunDetailResponse, RunMetadata, RunNote,
+    RunOutcome, TelemetryPoint, sanitize_slug,
 };
 use time::OffsetDateTime;
 use time::format_description::parse_borrowed;
@@ -164,6 +164,10 @@ impl RunRecorder {
                     meta.video_ready = true;
                     meta.video_segments = segments.len() as u32;
                 }
+                let alerts = load_alerts(&entry.path());
+                if !alerts.is_empty() {
+                    meta.alert_count = meta.alert_count.max(alerts.len() as u32);
+                }
                 let _ = write_json_atomic(&meta_path, &meta);
             }
         }
@@ -221,6 +225,21 @@ impl RunRecorder {
         let mut guard = self.finalizers.lock().await;
         guard.retain(|h| !h.is_finished());
         guard.push(handle);
+    }
+
+    /// Persist a health alert into the currently active run's `alerts.ndjson`
+    /// so it appears in `GET /api/v1/runs/{id}` and `pmttm-review.html`.
+    pub async fn record_alert(&self, alert: &HealthAlert) {
+        let mut guard = self.active.lock().await;
+        let Some(run) = guard.as_mut() else {
+            return;
+        };
+        if let Err(err) = append_record(&run.dir.join("alerts.ndjson"), alert) {
+            warn!(error = %err, dir = %run.dir.display(), "failed to append alerts.ndjson");
+            return;
+        }
+        run.meta.alert_count += 1;
+        let _ = write_json_atomic(&run.dir.join("run.json"), &run.meta);
     }
 
     pub async fn active_summary(&self) -> Option<ActiveRecording> {
@@ -545,6 +564,10 @@ impl RunRecorder {
                     meta.video_segments = indexed;
                     meta.video_ready = true;
                 }
+                let alert_n = load_alerts(&entry.path()).len() as u32;
+                if alert_n > meta.alert_count {
+                    meta.alert_count = alert_n;
+                }
                 runs.push(meta);
             }
         }
@@ -575,10 +598,16 @@ impl RunRecorder {
             run.video_segments = indexed;
             run.video_ready = true;
         }
+        let alerts = load_alerts(&dir);
+        let alert_n = alerts.len() as u32;
+        if alert_n > run.alert_count {
+            run.alert_count = alert_n;
+        }
         Ok(RunDetailResponse {
             run,
             frames,
             video_segments,
+            alerts,
         })
     }
 
@@ -804,6 +833,7 @@ fn create_run(runs_dir: &Path, now: i64, poll: &PrinterPoll) -> std::io::Result<
         timelapse_ready: false,
         video_ready: false,
         video_segments: 0,
+        alert_count: 0,
         rating: None,
         notes: Vec::new(),
     };
@@ -860,6 +890,17 @@ fn infer_outcome(state: &str, final_progress: f64) -> RunOutcome {
 
 fn append_telemetry(dir: &Path, point: &TelemetryPoint) -> std::io::Result<()> {
     append_record(&dir.join("telemetry.ndjson"), point)
+}
+
+fn load_alerts(dir: &Path) -> Vec<HealthAlert> {
+    let path = dir.join("alerts.ndjson");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<HealthAlert>(line).ok())
+        .collect()
 }
 
 fn append_record(path: &Path, point: &impl serde::Serialize) -> std::io::Result<()> {

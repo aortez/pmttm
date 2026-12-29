@@ -8,6 +8,7 @@ use crate::types::{
     ActionResponse, AddNoteRequest, ErrorResponse, FileListResponse, HealthResponse,
     InspectBedRequest, RunDetailResponse, RunListResponse, RunMetadata, SafetyState,
     SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryResponse, UploadResponse,
+    VisionCheckSummary,
 };
 
 #[derive(Debug, Error)]
@@ -206,6 +207,24 @@ impl PmttmClient {
             .http
             .post(self.url(&format!("/api/v1/runs/{run_id}/notes")))
             .json(req)
+            .send()
+            .await?;
+        Self::parse_json(resp).await
+    }
+
+    pub async fn ack_alert(&self, alert_id: &str) -> Result<ActionResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/alerts/{alert_id}/ack")))
+            .send()
+            .await?;
+        Self::parse_json(resp).await
+    }
+
+    pub async fn run_vision_check(&self) -> Result<VisionCheckSummary, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/health-check"))
             .send()
             .await?;
         Self::parse_json(resp).await

@@ -842,3 +842,160 @@ async fn shutdown_immediately_after_stop_awaits_in_flight_finalizer_and_job_swit
         );
     }
 }
+
+#[tokio::test]
+async fn health_watcher_vision_check_alerts_ack_and_opt_in_auto_pause() {
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Local mock OpenAI-compatible VLM server returning critical air-printing verdicts
+    // and counting how many image_url attachments were sent on each check.
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let image_counts = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
+    let calls_bg = Arc::clone(&vlm_calls);
+    let imgs_bg = Arc::clone(&image_counts);
+
+    let vlm_router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let calls_bg = Arc::clone(&calls_bg);
+            let imgs_bg = Arc::clone(&imgs_bg);
+            async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                let n_imgs = body["messages"][0]["content"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|item| item["type"] == "image_url")
+                            .count()
+                    })
+                    .unwrap_or(0);
+                imgs_bg.lock().await.push(n_imgs);
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"status\":\"critical\",\"issue\":\"air_printing\",\"confidence\":0.92,\"summary\":\"Nozzle climbed without visible layer growth\"}"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let vlm_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vlm");
+    let vlm_addr = vlm_listener.local_addr().expect("vlm addr");
+    tokio::spawn(async move {
+        axum::serve(vlm_listener, vlm_router)
+            .await
+            .expect("vlm serve");
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockPrinterBackend::new(5.0));
+    let camera = CameraHub::new(CameraSource::Mock { fps: 10 }, Duration::from_secs(30));
+    let recorder = RunRecorder::new(tmp.path()).expect("recorder");
+    let health = Arc::new(
+        pmttmd::health::HealthWatcher::new(pmttmd::health::HealthWatchConfig {
+            auto_pause_on_critical: true,
+            vision: Some(pmttmd::health::VisionCheckConfig {
+                endpoint_url: format!("http://{vlm_addr}"),
+                model: "mock-vl".into(),
+                api_key: None,
+                interval: Duration::from_secs(3600),
+                min_progress: 2.0,
+                min_confidence: 0.7,
+                confirm_count: 2,
+            }),
+            ..Default::default()
+        })
+        .expect("health watcher"),
+    );
+    let state = AppState::with_all(
+        backend,
+        camera,
+        recorder,
+        pmttmd::metrics::MetricsHub::disabled(),
+        health,
+    );
+    state.refresh_poll().await.expect("initial poll");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router(Arc::clone(&state)))
+            .await
+            .expect("serve");
+    });
+
+    let client = PmttmClient::new(format!("http://{addr}")).expect("client");
+    client
+        .set_safety(&SafetyUpdateRequest {
+            armed: Some(true),
+            bed_clear: Some(true),
+        })
+        .await
+        .expect("arm");
+    client
+        .start_print(&StartPrintRequest {
+            path: "SPATUL~1.BGC".into(),
+            bed_clear: true,
+        })
+        .await
+        .expect("start print");
+
+    // 1st critical vision check raises alert (1 image sent) but does NOT auto-pause yet (confirm_count=2).
+    let first = client.run_vision_check().await.expect("first vision check");
+    assert_eq!(first.status, "critical");
+    assert_eq!(first.issue, "air_printing");
+
+    let st1 = client.status().await.expect("status 1");
+    assert_eq!(st1.printer.normalized_state(), "PRINTING");
+    let h1 = st1.health.expect("health status");
+    assert!(h1.vision_configured);
+    assert_eq!(h1.active_alerts.len(), 1);
+    assert_eq!(h1.active_alerts[0].kind, "vision_anomaly");
+    assert!(!h1.active_alerts[0].auto_paused);
+    let alert_id = h1.active_alerts[0].id.clone();
+
+    // 2nd consecutive critical check sends 2 images (reference + current) and triggers opt-in auto-pause.
+    let second = client
+        .run_vision_check()
+        .await
+        .expect("second vision check");
+    assert_eq!(second.status, "critical");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*image_counts.lock().await, vec![1, 2]);
+
+    // Refresh poll to observe PAUSED state + auto-pause note on the run.
+    let st2 = client.status().await.expect("status 2");
+    assert!(
+        st2.health
+            .as_ref()
+            .unwrap()
+            .active_alerts
+            .iter()
+            .any(|a| a.id == alert_id && a.auto_paused)
+    );
+
+    // Acknowledge the alert via HTTP API.
+    let ack = client.ack_alert(&alert_id).await.expect("ack alert");
+    assert!(ack.ok);
+    let st3 = client.status().await.expect("status 3");
+    assert!(st3.health.as_ref().unwrap().active_alerts[0].acknowledged);
+
+    // Stop print and confirm alert persisted in run detail + offline review.
+    client.stop_job().await.expect("stop");
+    let runs = client.list_runs().await.expect("runs").runs;
+    assert_eq!(runs.len(), 1);
+    let detail = client.get_run(&runs[0].id).await.expect("detail");
+    assert_eq!(detail.alerts.len(), 1);
+    assert!(
+        detail
+            .run
+            .notes
+            .iter()
+            .any(|n| n.author == "pmttm-health" && n.text.contains("Auto-paused"))
+    );
+
+    let run_dir = tmp.path().join("runs").join(&runs[0].id);
+    wait_for_review(&run_dir, "Critical alert").await;
+}

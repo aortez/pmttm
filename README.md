@@ -2,7 +2,7 @@
 
 Local Rust companion stack for the Original Prusa CORE One+:
 
-- **`pmttmd`** — background daemon wrapping PrusaLink, an on-demand Buddy3D RTSP camera cache, safety-gated print control, optional Buddy UDP metrics, and automatic run/timelapse recording.
+- **`pmttmd`** — background daemon wrapping PrusaLink, an on-demand Buddy3D RTSP camera cache, safety-gated print control, optional Buddy UDP metrics, automated print-health watching, and automatic run/timelapse/video recording.
 - **`pmttm`** — CLI for status, snapshots, zero-heat bed inspection, uploads, safety arming, run notes, and offline print reviews.
 - **`pmttm-desktop`** — native `eframe` desktop workbench with live camera, temperature plot, USB files, recorded runs, and optional docked [Playtime](https://github.com/aortez/playtime) Operator Chat.
 
@@ -20,7 +20,9 @@ cargo build --release --workspace
 cargo run -p pmttmd -- --mock --data-dir /tmp/pmttm-mock
 
 # Run against a live printer (reads PrusaLink API key from ~/.config/prusa/prusalink)
-# Optional flags: --record-video (normal-speed MP4 segments), --metrics-bind (Buddy UDP metrics)
+# Optional flags: --record-video (normal-speed MP4 segments), --metrics-bind (Buddy UDP metrics),
+#                 --vision-check-url/--vision-check-model (periodic VLM anomaly checks),
+#                 --auto-pause-on-critical (opt-in auto-pause on confirmed critical alerts)
 pmttmd \
   --printer-url http://prusalink.local \
   --camera-rtsp rtsp://camera.local:554/live \

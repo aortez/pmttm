@@ -137,6 +137,13 @@ Images and clips use paths relative to the run directory. See docs/review.md."#)
         #[arg(long)]
         rating: Option<u8>,
     },
+    /// Acknowledge an active print-health alert by ID.
+    Ack {
+        /// Alert ID shown in `pmttm status`.
+        id: String,
+    },
+    /// Run an on-demand vision print-health check (requires --vision-check-url on pmttmd).
+    Check,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -269,6 +276,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     s.safety.armed,
                     s.safety.bed_clear_confirmed_at_ms.is_some()
                 );
+                if let Some(h) = &s.health {
+                    for alert in &h.active_alerts {
+                        let ack = if alert.acknowledged { " [ack]" } else { "" };
+                        println!(
+                            "Alert:   [{:?}] {} ({}){ack}: {}",
+                            alert.severity, alert.id, alert.kind, alert.message
+                        );
+                    }
+                    if let Some(v) = &h.last_vision_check {
+                        println!(
+                            "Vision:  {} (issue={}, conf={:.0}%) — {}",
+                            v.status,
+                            v.issue,
+                            v.confidence * 100.0,
+                            v.summary
+                        );
+                    }
+                }
             }
         }
         Command::Files { path } => {
@@ -437,6 +462,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         seg.path, seg.duration_s, seg.fps, seg.frame_count, seg.end_reason
                     );
                 }
+                for alert in &detail.alerts {
+                    println!(
+                        "Alert:     [{:?}] {}: {}",
+                        alert.severity, alert.kind, alert.message
+                    );
+                }
                 if let Some(rating) = r.rating {
                     println!("Rating:    {rating}/5");
                 }
@@ -493,6 +524,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&meta)?);
             } else {
                 println!("updated run {} (notes={})", meta.id, meta.notes.len());
+            }
+        }
+        Command::Ack { id } => {
+            let resp = client.ack_alert(&id).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", resp.message);
+            }
+        }
+        Command::Check => {
+            let summary = client.run_vision_check().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Vision check: {} (issue={}, confidence={:.0}%) — {}",
+                    summary.status,
+                    summary.issue,
+                    summary.confidence * 100.0,
+                    summary.summary
+                );
             }
         }
     }

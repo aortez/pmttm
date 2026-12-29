@@ -59,6 +59,8 @@ pub enum UiCommand {
     },
     SaveSnapshot(PathBuf),
     SetCameraLive(bool),
+    AckAlert(String),
+    RunVisionCheck,
 }
 
 #[derive(Debug)]
@@ -363,6 +365,34 @@ impl DaemonWorker {
                                 }
                                 UiCommand::SetCameraLive(live) => {
                                     camera_live = live;
+                                }
+                                UiCommand::AckAlert(alert_id) => {
+                                    let res = client
+                                        .ack_alert(&alert_id)
+                                        .await
+                                        .map(|a| a.message)
+                                        .map_err(|e| e.to_string());
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
+                                    publish_status(&worker_slots, &ctx, st);
+                                }
+                                UiCommand::RunVisionCheck => {
+                                    let res = client
+                                        .run_vision_check()
+                                        .await
+                                        .map(|v| {
+                                            format!(
+                                                "Vision check: {} ({}, {:.0}%) — {}",
+                                                v.status,
+                                                v.issue,
+                                                v.confidence * 100.0,
+                                                v.summary
+                                            )
+                                        })
+                                        .map_err(|e| e.to_string());
+                                    send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
+                                    let st = client.status().await.map(Box::new).map_err(|e| e.to_string());
+                                    publish_status(&worker_slots, &ctx, st);
                                 }
                             }
                         }
