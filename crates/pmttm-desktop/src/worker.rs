@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,8 +18,11 @@ use bytes::Bytes;
 use eframe::egui::Context;
 use pmttm_core::{
     AddNoteRequest, FileListResponse, InspectBedRequest, PmttmClient, RunDetailResponse,
-    RunMetadata, SafetyUpdateRequest, StartPrintRequest, StatusResponse, TelemetryPoint,
+    RunMetadata, SafetyUpdateRequest, SliceRequest, StartPrintRequest, StatusResponse,
+    TelemetryPoint, slice_model_with_cancel,
 };
+
+static SLICE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pause live camera polling when the UI hasn't painted for this long.
 const UI_IDLE_CAMERA_PAUSE_MS: i64 = 3_000;
@@ -52,6 +55,11 @@ pub enum UiCommand {
     UploadFile {
         local_path: PathBuf,
         remote_name: String,
+    },
+    SliceAndUpload {
+        model_path: PathBuf,
+        slicer_bin: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
     },
     AddNote {
         run_id: String,
@@ -99,7 +107,7 @@ struct SharedSlots {
     latest_runs: Mutex<Option<Result<Vec<RunMetadata>, String>>>,
     last_ui_paint_ms: AtomicI64,
     camera_visible: AtomicBool,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl SharedSlots {
@@ -110,7 +118,7 @@ impl SharedSlots {
             latest_runs: Mutex::new(None),
             last_ui_paint_ms: AtomicI64::new(now),
             camera_visible: AtomicBool::new(true),
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -186,6 +194,7 @@ impl DaemonWorker {
         let slots = Arc::new(SharedSlots::new(now_ms()));
         let worker_slots = Arc::clone(&slots);
         let vision_inflight = Arc::new(AtomicBool::new(false));
+        let slice_inflight = Arc::new(AtomicBool::new(false));
 
         thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -337,6 +346,57 @@ impl DaemonWorker {
                                     send_discrete(&ev_tx, &ctx, WorkerEvent::Action(res));
                                     let fl = client.list_files(None).await.map_err(|e| e.to_string());
                                     send_discrete(&ev_tx, &ctx, WorkerEvent::Files(fl));
+                                }
+                                UiCommand::SliceAndUpload {
+                                    model_path,
+                                    slicer_bin,
+                                    config_paths,
+                                } => {
+                                    if slice_inflight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_err()
+                                    {
+                                        send_discrete(
+                                            &ev_tx,
+                                            &ctx,
+                                            WorkerEvent::Action(Err(
+                                                "Slice & upload already in progress".into(),
+                                            )),
+                                        );
+                                        continue;
+                                    }
+                                    // Run PrusaSlicer and upload off the command loop so
+                                    // emergency STOP, Pause, and telemetry stay responsive.
+                                    let bg_client = client.clone();
+                                    let bg_tx = ev_tx.clone();
+                                    let bg_ctx = ctx.clone();
+                                    let bg_flag = Arc::clone(&slice_inflight);
+                                    let bg_cancel = Arc::clone(&worker_slots.shutdown);
+                                    tokio::spawn(async move {
+                                        let _guard = ResetFlagGuard(bg_flag);
+                                        let res = run_slice_and_upload(
+                                            &bg_client,
+                                            model_path,
+                                            slicer_bin,
+                                            config_paths,
+                                            bg_cancel,
+                                        )
+                                        .await;
+                                        let ok = res.is_ok();
+                                        send_discrete(&bg_tx, &bg_ctx, WorkerEvent::Action(res));
+                                        if ok {
+                                            let fl = bg_client
+                                                .list_files(None)
+                                                .await
+                                                .map_err(|e| e.to_string());
+                                            send_discrete(&bg_tx, &bg_ctx, WorkerEvent::Files(fl));
+                                        }
+                                    });
                                 }
                                 UiCommand::AddNote { run_id, req } => {
                                     let res = client
@@ -507,6 +567,75 @@ fn open_review(id: &str) -> std::io::Result<String> {
     let report = pmttm_review::generate(&dir, None)?;
     pmttm_review::open(&report.path)?;
     Ok(format!("Opened {}", report.path.display()))
+}
+
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TempSliceDir(PathBuf);
+
+impl Drop for TempSliceDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run_slice_and_upload(
+    client: &PmttmClient,
+    model_path: PathBuf,
+    slicer_bin: Option<PathBuf>,
+    config_paths: Vec<PathBuf>,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let seq = SLICE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pmttm-desktop-slice-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed to create temporary slice directory: {e}"))?;
+    let _tmp_guard = TempSliceDir(tmp_dir.clone());
+
+    let mut req = SliceRequest::new(model_path);
+    req.output = Some(tmp_dir);
+    req.slicer_bin = slicer_bin;
+    req.config_paths = config_paths;
+
+    let slice = tokio::task::spawn_blocking(move || slice_model_with_cancel(&req, Some(&cancel)))
+        .await
+        .map_err(|e| format!("Slicer task failed: {e}"))?
+        .map_err(|e| format!("Slice failed: {e}"))?;
+
+    let remote_name = slice
+        .output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sliced.bgcode")
+        .to_owned();
+    let bytes = fs::read(&slice.output_path).map_err(|e| {
+        format!(
+            "Failed to read sliced output {}: {e}",
+            slice.output_path.display()
+        )
+    })?;
+    let uploaded = client
+        .upload_file(&remote_name, Bytes::from(bytes), true)
+        .await
+        .map_err(|e| format!("Sliced ok, but upload failed: {e}"))?;
+
+    let mut msg = format!(
+        "Sliced & uploaded {} ({} bytes",
+        uploaded.remote_path, uploaded.bytes
+    );
+    if let Some(summary) = slice.metadata.short_summary() {
+        msg.push_str(" · ");
+        msg.push_str(&summary);
+    }
+    msg.push_str("; not started)");
+    Ok(msg)
 }
 
 fn send_discrete(tx: &SyncSender<WorkerEvent>, ctx: &Context, ev: WorkerEvent) {
@@ -682,5 +811,237 @@ mod tests {
             "STOP was delayed by slow vision check: {:?}",
             stop_sent.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_slice_and_upload_does_not_delay_emergency_stop() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let seq = SLICE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pmttm-worker-slice-stop-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("slow.stl");
+        fs::write(&model, b"solid s\nendsolid s\n").unwrap();
+        let marker = dir.join("started");
+        let slicer = dir.join("slow-slicer.sh");
+        fs::write(
+            &slicer,
+            format!("#!/bin/sh\ntouch \"{}\"\nexec sleep 5\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&slicer).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&slicer, perms).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_hit = Arc::new(AtomicBool::new(false));
+        let stop_hit_bg = Arc::clone(&stop_hit);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let stop_hit_bg = Arc::clone(&stop_hit_bg);
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let body = if line.starts_with("POST /api/v1/job/stop ") {
+                        stop_hit_bg.store(true, Ordering::SeqCst);
+                        r#"{"ok":true,"message":"stopped"}"#
+                    } else if line.starts_with("GET /api/v1/files") {
+                        r#"{"storage":"usb","path":"/usb/","files":[]}"#
+                    } else {
+                        r#"{"ok":true,"message":"ok"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let worker = DaemonWorker::spawn(format!("http://{addr}"), false, Context::default());
+        worker.send(UiCommand::SliceAndUpload {
+            model_path: model,
+            slicer_bin: Some(slicer),
+            config_paths: Vec::new(),
+        });
+        let wait_start = Instant::now();
+        while !marker.exists() && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "mock slicer did not start");
+
+        let stop_sent = Instant::now();
+        worker.send(UiCommand::Stop);
+        while !stop_hit.load(Ordering::SeqCst) && stop_sent.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stop_hit.load(Ordering::SeqCst));
+        assert!(
+            stop_sent.elapsed() < Duration::from_millis(400),
+            "STOP was delayed by slow slice: {:?}",
+            stop_sent.elapsed()
+        );
+
+        drop(worker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slice_and_upload_uploads_bgcode_without_starting_print() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let seq = SLICE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pmttm-worker-slice-ok-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("mount.stl");
+        fs::write(&model, b"solid m\nendsolid m\n").unwrap();
+        let cfg = dir.join("profile.ini");
+        fs::write(&cfg, "printer_model = COREONE\n").unwrap();
+
+        let mut bgcode = Vec::new();
+        bgcode.extend_from_slice(b"GCDE");
+        bgcode.extend_from_slice(&1u32.to_le_bytes());
+        bgcode.extend_from_slice(&0u16.to_le_bytes());
+        let pmeta = b"printer_model=COREONE\nfilament_type=PLA\nlayer_height=0.2\n";
+        bgcode.extend_from_slice(&3u16.to_le_bytes());
+        bgcode.extend_from_slice(&0u16.to_le_bytes());
+        bgcode.extend_from_slice(&(pmeta.len() as u32).to_le_bytes());
+        bgcode.extend_from_slice(&0u16.to_le_bytes());
+        bgcode.extend_from_slice(pmeta);
+        let fixture = dir.join("fixture.bgcode");
+        fs::write(&fixture, &bgcode).unwrap();
+
+        let slicer = dir.join("fake-slicer.sh");
+        fs::write(
+            &slicer,
+            format!(
+                "#!/bin/sh\nset -eu\nfor a in \"$@\"; do case \"$a\" in --output=*) cp \"{}\" \"${{a#--output=}}\" ;; esac; done\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&slicer).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&slicer, perms).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uploaded = Arc::new(Mutex::new(None::<(String, Vec<u8>)>));
+        let uploaded_bg = Arc::clone(&uploaded);
+        let start_called = Arc::new(AtomicBool::new(false));
+        let start_bg = Arc::clone(&start_called);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let uploaded_bg = Arc::clone(&uploaded_bg);
+                let start_bg = Arc::clone(&start_bg);
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let end = header_end.unwrap_or(raw.len());
+                    let head = String::from_utf8_lossy(&raw[..end]);
+                    let line = head.lines().next().unwrap_or("").to_owned();
+                    let body = if line.starts_with("POST /api/v1/files/upload") {
+                        let payload = raw[end..].to_vec();
+                        let len = payload.len();
+                        *uploaded_bg.lock().unwrap() = Some((line, payload));
+                        format!(r#"{{"ok":true,"remote_path":"/usb/mount.bgcode","bytes":{len}}}"#)
+                    } else if line.starts_with("POST /api/v1/print/start") {
+                        start_bg.store(true, Ordering::SeqCst);
+                        r#"{"ok":true,"message":"started"}"#.to_owned()
+                    } else if line.starts_with("GET /api/v1/files") {
+                        r#"{"storage":"usb","path":"/usb/","files":[]}"#.to_owned()
+                    } else {
+                        r#"{"ok":true,"message":"ok"}"#.to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let worker = DaemonWorker::spawn(format!("http://{addr}"), false, Context::default());
+        worker.send(UiCommand::SliceAndUpload {
+            model_path: model,
+            slicer_bin: Some(slicer),
+            config_paths: vec![cfg],
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut action_msg = None;
+        while Instant::now() < deadline && action_msg.is_none() {
+            for ev in worker.poll() {
+                if let WorkerEvent::Action(res) = ev {
+                    action_msg = Some(res);
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let msg = action_msg
+            .expect("action event received")
+            .expect("slice & upload succeeded");
+        assert!(msg.contains("Sliced & uploaded /usb/mount.bgcode"), "{msg}");
+        assert!(msg.contains("COREONE"), "{msg}");
+        assert!(msg.contains("not started"), "{msg}");
+        assert!(!start_called.load(Ordering::SeqCst));
+
+        let (req_line, payload) = uploaded.lock().unwrap().clone().expect("upload captured");
+        assert!(req_line.contains("name=mount.bgcode"), "{req_line}");
+        assert_eq!(payload, bgcode);
+
+        drop(worker);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

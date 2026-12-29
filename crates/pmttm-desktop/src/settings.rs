@@ -33,6 +33,8 @@ pub struct DesktopSettings {
     pub chat_launcher: Option<PathBuf>,
     pub chat_bin: Option<PathBuf>,
     pub chat_state_dir: Option<PathBuf>,
+    pub slicer_bin: Option<PathBuf>,
+    pub slicer_config: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub chat_open: bool,
     #[serde(default = "default_true")]
@@ -47,6 +49,8 @@ impl Default for DesktopSettings {
             chat_launcher: None,
             chat_bin: None,
             chat_state_dir: None,
+            slicer_bin: None,
+            slicer_config: None,
             chat_open: true,
             camera_live: true,
         }
@@ -68,6 +72,8 @@ impl DesktopSettings {
             chat_launcher: trim_opt_path(self.chat_launcher.as_deref()),
             chat_bin: trim_opt_path(self.chat_bin.as_deref()),
             chat_state_dir: trim_opt_path(self.chat_state_dir.as_deref()),
+            slicer_bin: trim_opt_path(self.slicer_bin.as_deref()),
+            slicer_config: trim_opt_path(self.slicer_config.as_deref()),
             chat_open: self.chat_open,
             camera_live: self.camera_live,
         }
@@ -158,6 +164,8 @@ mod tests {
             chat_launcher: Some(PathBuf::from("   ")),
             chat_bin: Some(PathBuf::from(" /opt/playtime-chat ")),
             chat_state_dir: Some(PathBuf::from("")),
+            slicer_bin: Some(PathBuf::from(" /usr/bin/prusa-slicer ")),
+            slicer_config: Some(PathBuf::from("   ")),
             chat_open: false,
             camera_live: false,
         };
@@ -168,6 +176,11 @@ mod tests {
         assert_eq!(loaded.chat_launcher, None);
         assert_eq!(loaded.chat_bin, Some(PathBuf::from("/opt/playtime-chat")));
         assert_eq!(loaded.chat_state_dir, None);
+        assert_eq!(
+            loaded.slicer_bin,
+            Some(PathBuf::from("/usr/bin/prusa-slicer"))
+        );
+        assert_eq!(loaded.slicer_config, None);
         assert!(!loaded.chat_open);
         assert!(!loaded.camera_live);
 
@@ -183,6 +196,8 @@ mod tests {
         let loaded = DesktopSettings::load(&path).expect("load partial");
         assert_eq!(loaded.daemon_url, DEFAULT_DAEMON_URL);
         assert_eq!(loaded.chat_profile.as_deref(), Some("qwen-vl"));
+        assert_eq!(loaded.slicer_bin, None);
+        assert_eq!(loaded.slicer_config, None);
         assert!(loaded.chat_open);
         assert!(loaded.camera_live);
 

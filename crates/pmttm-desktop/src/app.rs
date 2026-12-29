@@ -2,7 +2,7 @@
 //! Operator Chat (`playtime-chat-ui`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{
@@ -12,7 +12,7 @@ use eframe::egui::{
 use pmttm_core::{
     AddNoteRequest, AlertSeverity, DEFAULT_DAEMON_URL, FileListResponse, LiveMetrics,
     RunDetailResponse, RunMetadata, RunOutcome, SafetyUpdateRequest, StatusResponse,
-    TelemetryPoint, default_data_dir,
+    TelemetryPoint, default_data_dir, is_3mf_project, is_sliceable_model,
 };
 
 use crate::chat_dock::{ChatDock, ChatDockConfig, pmttm_chat_theme};
@@ -48,6 +48,8 @@ pub enum WorkbenchTab {
 pub struct DesktopConfig {
     pub daemon_url: String,
     pub camera_live: bool,
+    pub slicer_bin: Option<PathBuf>,
+    pub slicer_config: Option<PathBuf>,
     pub chat: ChatDockConfig,
     pub settings: DesktopSettings,
     pub settings_path: Option<PathBuf>,
@@ -61,6 +63,8 @@ impl Default for DesktopConfig {
         Self {
             daemon_url: DEFAULT_DAEMON_URL.to_owned(),
             camera_live: true,
+            slicer_bin: None,
+            slicer_config: None,
             chat: ChatDockConfig {
                 open_on_start: true,
                 ..Default::default()
@@ -82,6 +86,8 @@ impl DesktopConfig {
         Self {
             daemon_url: normalized.daemon_url.clone(),
             camera_live: normalized.camera_live,
+            slicer_bin: normalized.slicer_bin.clone(),
+            slicer_config: normalized.slicer_config.clone(),
             chat: ChatDockConfig {
                 profile: normalized.chat_profile.clone(),
                 launcher: normalized.chat_launcher.clone(),
@@ -106,6 +112,8 @@ struct SettingsDraft {
     chat_launcher: String,
     chat_bin: String,
     chat_state_dir: String,
+    slicer_bin: String,
+    slicer_config: String,
     chat_open: bool,
     camera_live: bool,
 }
@@ -130,6 +138,16 @@ impl SettingsDraft {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            slicer_bin: s
+                .slicer_bin
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            slicer_config: s
+                .slicer_config
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             chat_open: s.chat_open,
             camera_live: s.camera_live,
         }
@@ -142,6 +160,8 @@ impl SettingsDraft {
             chat_launcher: Some(PathBuf::from(&self.chat_launcher)),
             chat_bin: Some(PathBuf::from(&self.chat_bin)),
             chat_state_dir: Some(PathBuf::from(&self.chat_state_dir)),
+            slicer_bin: Some(PathBuf::from(&self.slicer_bin)),
+            slicer_config: Some(PathBuf::from(&self.slicer_config)),
             chat_open: self.chat_open,
             camera_live: self.camera_live,
         }
@@ -157,6 +177,8 @@ struct TempSample {
 
 pub struct PmttmApp {
     daemon_url: String,
+    slicer_bin: Option<PathBuf>,
+    slicer_config: Option<PathBuf>,
     offline_test: bool,
     worker: Option<DaemonWorker>,
     tab: WorkbenchTab,
@@ -219,6 +241,8 @@ impl PmttmApp {
         let action_banner = config.startup_warning.map(|msg| (false, msg));
         Self {
             daemon_url: config.daemon_url,
+            slicer_bin: config.slicer_bin,
+            slicer_config: config.slicer_config,
             offline_test: config.offline_test,
             worker,
             tab: WorkbenchTab::Live,
@@ -264,6 +288,10 @@ impl PmttmApp {
 
     pub fn set_action_banner_for_test(&mut self, ok: bool, message: String) {
         self.action_banner = Some((ok, message));
+    }
+
+    pub fn set_upload_path_for_test(&mut self, path: impl Into<String>) {
+        self.upload_path_input = path.into();
     }
 
     pub fn set_runs_for_test(&mut self, runs: Vec<RunMetadata>) {
@@ -332,6 +360,8 @@ impl PmttmApp {
 
         self.settings = next.clone();
         self.settings_draft = SettingsDraft::from_settings(&next);
+        self.slicer_bin = next.slicer_bin.clone();
+        self.slicer_config = next.slicer_config.clone();
         self.chat.apply_settings(
             next.chat_profile.clone(),
             next.chat_launcher.clone(),
@@ -1083,25 +1113,77 @@ impl PmttmApp {
             });
 
             ui.add_space(6.0);
+            let trimmed_input = self.upload_path_input.trim().to_owned();
+            let is_model =
+                !trimmed_input.is_empty() && is_sliceable_model(Path::new(&trimmed_input));
+            let btn_label = if is_model { "Slice & Upload" } else { "Upload" };
+            let btn_reserve = if is_model { 114.0 } else { 78.0 };
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.upload_path_input)
-                        .hint_text("/path/to/model.bgcode")
-                        .desired_width((ui.available_width() - 78.0).max(80.0)),
+                        .hint_text("/path/to/model.bgcode, .stl, or .3mf")
+                        .desired_width((ui.available_width() - btn_reserve).max(80.0)),
                 );
-                if ui.button("Upload").clicked() && !self.upload_path_input.trim().is_empty() {
-                    let local_path = PathBuf::from(self.upload_path_input.trim());
-                    let remote_name = local_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("upload.bgcode")
-                        .to_owned();
-                    self.send_cmd(UiCommand::UploadFile {
-                        local_path,
-                        remote_name,
-                    });
+                if ui.button(btn_label).clicked() && !trimmed_input.is_empty() {
+                    let local_path = PathBuf::from(&trimmed_input);
+                    if is_model {
+                        if !is_3mf_project(&local_path) && self.slicer_config.is_none() {
+                            self.action_banner = Some((
+                                false,
+                                "Set a PrusaSlicer config (.ini) in Settings (or PMTTM_SLICER_CONFIG) before slicing STL/OBJ models.".into(),
+                            ));
+                        } else {
+                            self.action_banner = Some((
+                                true,
+                                format!("Slicing {} via PrusaSlicer…", local_path.display()),
+                            ));
+                            self.send_cmd(UiCommand::SliceAndUpload {
+                                model_path: local_path,
+                                slicer_bin: self.slicer_bin.clone(),
+                                config_paths: self.slicer_config.clone().into_iter().collect(),
+                            });
+                        }
+                    } else {
+                        let remote_name = local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("upload.bgcode")
+                            .to_owned();
+                        self.send_cmd(UiCommand::UploadFile {
+                            local_path,
+                            remote_name,
+                        });
+                    }
                 }
             });
+            if is_model {
+                ui.add_space(3.0);
+                let (hint, col) = if let Some(cfg) = &self.slicer_config {
+                    let cfg_name = cfg
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("profile.ini");
+                    (
+                        format!(
+                            "PrusaSlicer -> .bgcode using {cfg_name} (uploads only, never auto-starts)."
+                        ),
+                        TEAL,
+                    )
+                } else if is_3mf_project(Path::new(&trimmed_input)) {
+                    (
+                        "PrusaSlicer -> .bgcode using .3mf project settings (uploads only, never auto-starts)."
+                            .to_owned(),
+                        TEAL,
+                    )
+                } else {
+                    (
+                        "Configure a PrusaSlicer config (.ini) in Settings before slicing STL/OBJ."
+                            .to_owned(),
+                        AMBER,
+                    )
+                };
+                ui.label(RichText::new(hint).size(10.5).color(col));
+            }
 
             if !can_start {
                 ui.add_space(4.0);
@@ -1600,7 +1682,7 @@ impl PmttmApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(vec2(480.0, 0.0))
+            .fixed_size(vec2(480.0, 500.0))
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .frame(
                 egui::Frame::window(&ctx.global_style())
@@ -1621,112 +1703,154 @@ impl PmttmApp {
                         .color(INK_MUTED),
                 );
 
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("PLAYTIME OPERATOR CHAT")
-                        .font(FontId::monospace(11.0))
-                        .strong()
-                        .color(TEAL),
-                );
-                ui.add_space(4.0);
-                let profile_lbl = ui.label(
-                    RichText::new("Default Playtime profile")
-                        .size(11.5)
-                        .color(INK_SECONDARY),
-                );
-                let profile_resp = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.chat_profile)
-                            .hint_text("e.g. your-vl-profile")
-                            .desired_width(ui.available_width()),
-                    )
-                    .labelled_by(profile_lbl.id);
-                if profile_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    want_save = true;
-                }
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.settings_draft.chat_open,
-                    "Open Operator Chat drawer on startup",
-                );
-                if self.chat.is_connected() {
-                    ui.label(
-                        RichText::new(
-                            "Chat profile and path changes apply the next time you Connect.",
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pmttm_settings_scroll")
+                    .min_scrolled_height(360.0)
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("PLAYTIME OPERATOR CHAT")
+                                .font(FontId::monospace(11.0))
+                                .strong()
+                                .color(TEAL),
+                        );
+                        ui.add_space(4.0);
+                        let profile_lbl = ui.label(
+                            RichText::new("Default Playtime profile")
+                                .size(11.5)
+                                .color(INK_SECONDARY),
+                        );
+                        let profile_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.chat_profile)
+                                    .hint_text("e.g. your-vl-profile")
+                                    .desired_width(ui.available_width()),
+                            )
+                            .labelled_by(profile_lbl.id);
+                        if profile_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            want_save = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.settings_draft.chat_open,
+                            "Open Operator Chat drawer on startup",
+                        );
+                        if self.chat.is_connected() {
+                            ui.label(
+                                RichText::new(
+                                    "Chat profile and path changes apply the next time you Connect.",
+                                )
+                                .size(10.5)
+                                .color(AMBER),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("PRUSASLICER (STL / 3MF -> BGCODE)")
+                                .font(FontId::monospace(11.0))
+                                .strong()
+                                .color(TEAL),
+                        );
+                        ui.add_space(4.0);
+                        let slicer_cfg_lbl = ui.label(
+                            RichText::new("PrusaSlicer config (.ini)")
+                                .size(11.5)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.slicer_config)
+                                .hint_text("/path/to/printer-profile.ini")
+                                .desired_width(ui.available_width()),
                         )
-                        .size(10.5)
-                        .color(AMBER),
-                    );
-                }
+                        .labelled_by(slicer_cfg_lbl.id);
+                        ui.add_space(4.0);
+                        let slicer_bin_lbl = ui.label(
+                            RichText::new("PrusaSlicer executable (optional)")
+                                .size(11.0)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.slicer_bin)
+                                .hint_text("leave blank to auto-detect on PATH")
+                                .desired_width(ui.available_width()),
+                        )
+                        .labelled_by(slicer_bin_lbl.id);
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("DAEMON & CAMERA")
-                        .font(FontId::monospace(11.0))
-                        .strong()
-                        .color(TEAL),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("pmttmd daemon URL")
-                        .size(11.5)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings_draft.daemon_url)
-                        .hint_text(DEFAULT_DAEMON_URL)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.settings_draft.camera_live,
-                    "Start live camera feed on startup",
-                );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("DAEMON & CAMERA")
+                                .font(FontId::monospace(11.0))
+                                .strong()
+                                .color(TEAL),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("pmttmd daemon URL")
+                                .size(11.5)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.daemon_url)
+                                .hint_text(DEFAULT_DAEMON_URL)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.settings_draft.camera_live,
+                            "Start live camera feed on startup",
+                        );
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("ADVANCED PLAYTIME PATHS (OPTIONAL)")
-                        .font(FontId::monospace(11.0))
-                        .strong()
-                        .color(TEAL),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Launcher script (run-strata.py)")
-                        .size(11.0)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings_draft.chat_launcher)
-                        .hint_text("leave blank to auto-detect")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("playtime-chat binary")
-                        .size(11.0)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings_draft.chat_bin)
-                        .hint_text("leave blank to auto-detect")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Chat state directory")
-                        .size(11.0)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings_draft.chat_state_dir)
-                        .hint_text("leave blank for default XDG state dir")
-                        .desired_width(ui.available_width()),
-                );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("ADVANCED PLAYTIME PATHS (OPTIONAL)")
+                                .font(FontId::monospace(11.0))
+                                .strong()
+                                .color(TEAL),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Launcher script (run-strata.py)")
+                                .size(11.0)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.chat_launcher)
+                                .hint_text("leave blank to auto-detect")
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("playtime-chat binary")
+                                .size(11.0)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.chat_bin)
+                                .hint_text("leave blank to auto-detect")
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Chat state directory")
+                                .size(11.0)
+                                .color(INK_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.chat_state_dir)
+                                .hint_text("leave blank for default XDG state dir")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
 
                 if let Some((ok, msg)) = &self.settings_feedback {
                     ui.add_space(8.0);
