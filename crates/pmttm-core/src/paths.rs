@@ -14,6 +14,20 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".pmttm")
 }
 
+pub fn default_config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("pmttm");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".config/pmttm");
+    }
+    PathBuf::from(".pmttm")
+}
+
+pub fn default_desktop_settings_path() -> PathBuf {
+    default_config_dir().join("desktop.json")
+}
+
 pub fn default_api_key_file() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("prusa/prusalink");

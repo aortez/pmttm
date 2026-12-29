@@ -59,6 +59,7 @@ pub struct ChatDock {
     active_target_label: Option<String>,
     connect_error: Option<String>,
     pending_prompt: Option<String>,
+    profile_to_persist: Option<String>,
 }
 
 impl ChatDock {
@@ -79,7 +80,29 @@ impl ChatDock {
             active_target_label: None,
             connect_error: None,
             pending_prompt: None,
+            profile_to_persist: None,
         }
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn take_profile_to_persist(&mut self) -> Option<String> {
+        self.profile_to_persist.take()
+    }
+
+    pub fn apply_settings(
+        &mut self,
+        profile: Option<String>,
+        launcher: Option<PathBuf>,
+        playtime_chat_bin: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+    ) {
+        self.profile = profile.unwrap_or_default();
+        self.launcher = launcher;
+        self.playtime_chat_bin = playtime_chat_bin;
+        self.state_dir = state_dir;
     }
 
     pub fn is_connected(&self) -> bool {
@@ -170,6 +193,8 @@ impl ChatDock {
                 );
                 return;
             }
+            self.profile = profile.clone();
+            self.profile_to_persist = Some(profile.clone());
             match resolve_launcher(self.launcher.clone()) {
                 Ok(launcher) => EndpointSource::ProfileHold { profile, launcher },
                 Err(err) => {
@@ -320,19 +345,26 @@ impl ChatDock {
                             .color(self.theme.ink_muted),
                     );
                 } else {
-                    ui.label(
+                    let profile_lbl = ui.label(
                         RichText::new("Playtime profile")
                             .size(11.5)
                             .color(self.theme.ink_secondary),
                     );
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.profile)
-                            .hint_text("e.g. your-vl-profile")
-                            .desired_width(ui.available_width()),
-                    );
+                    let resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.profile)
+                                .hint_text("e.g. your-vl-profile")
+                                .desired_width(ui.available_width()),
+                        )
+                        .labelled_by(profile_lbl.id);
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         want_connect = true;
                     }
+                    ui.label(
+                        RichText::new("Remembered automatically on Connect (or edit in Settings).")
+                            .size(10.5)
+                            .color(self.theme.ink_muted),
+                    );
                 }
 
                 ui.add_space(8.0);

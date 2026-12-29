@@ -2643,6 +2643,7 @@ dependencies = [
  "pmttm-core",
  "pmttm-review",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
 ]
