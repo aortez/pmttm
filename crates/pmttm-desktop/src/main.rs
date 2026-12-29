@@ -118,20 +118,14 @@ fn main() -> ExitCode {
         saved.chat_open
     };
 
-    let slicer_bin = args
-        .slicer_bin
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| saved.slicer_bin.clone());
-    let slicer_config = args
-        .slicer_config
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| saved.slicer_config.clone());
+    let slicer_bin_override = args.slicer_bin.filter(|p| !p.as_os_str().is_empty());
+    let slicer_config_override = args.slicer_config.filter(|p| !p.as_os_str().is_empty());
 
     let config = DesktopConfig {
         daemon_url,
         camera_live,
-        slicer_bin,
-        slicer_config,
+        slicer_bin_override,
+        slicer_config_override,
         chat: ChatDockConfig {
             profile: args.chat_profile.or_else(|| saved.chat_profile.clone()),
             endpoint: args.chat_endpoint,

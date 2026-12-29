@@ -1,13 +1,15 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pmttm_core::{
-    AddNoteRequest, DEFAULT_DAEMON_URL, DEFAULT_SLICE_TIMEOUT_SECS, InspectBedRequest, PmttmClient,
-    RunOutcome, SafetyUpdateRequest, SliceRequest, SliceResult, StartPrintRequest, UploadResponse,
-    parse_center_xy, slice_model,
+    AddNoteRequest, DEFAULT_DAEMON_URL, DEFAULT_SLICE_TIMEOUT_SECS, InspectBedRequest,
+    MAX_UPLOAD_BYTES, PmttmClient, RunOutcome, SafetyUpdateRequest, SliceRequest, SliceResult,
+    StartPrintRequest, UploadResponse, parse_center_xy, slice_model_with_cancel,
 };
 use serde::Serialize;
 
@@ -259,6 +261,20 @@ struct SliceJsonOutput {
     uploaded: Option<UploadResponse>,
 }
 
+fn read_upload_bytes(path: &Path) -> Result<Bytes, Box<dyn std::error::Error>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "file {} is {} bytes, exceeding the {} MiB upload limit",
+            path.display(),
+            meta.len(),
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+    Ok(Bytes::from(fs::read(path)?))
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let make_client = || PmttmClient::new(&cli.url);
@@ -409,7 +425,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or("upload.bgcode")
                     .to_owned()
             });
-            let data = Bytes::from(fs::read(&file)?);
+            let data = read_upload_bytes(&file)?;
             let resp = client.upload_file(&remote, data, !no_overwrite).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -468,7 +484,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 timeout: Duration::from_secs(timeout_s),
                 extra_args,
             };
-            let slice = tokio::task::spawn_blocking(move || slice_model(&req)).await??;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_sig = Arc::clone(&cancel);
+            let sig_task = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_sig.store(true, Ordering::SeqCst);
+                }
+            });
+            let cancel_slice = Arc::clone(&cancel);
+            let slice_res = tokio::task::spawn_blocking(move || {
+                slice_model_with_cancel(&req, Some(&cancel_slice))
+            })
+            .await;
+            sig_task.abort();
+            let slice = slice_res??;
 
             let uploaded = if upload {
                 let client = make_client()?;
@@ -484,7 +513,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .to_owned()
                 });
-                let data = Bytes::from(fs::read(&slice.output_path)?);
+                let data = read_upload_bytes(&slice.output_path).map_err(|err| {
+                    format!(
+                        "sliced output saved at {}, but upload failed: {err}",
+                        slice.output_path.display()
+                    )
+                })?;
                 let resp = client
                     .upload_file(&remote, data, !no_overwrite)
                     .await

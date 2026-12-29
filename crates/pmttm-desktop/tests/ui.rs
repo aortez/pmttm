@@ -436,11 +436,17 @@ fn health_alerts_render_pill_and_banner_without_breaking_layout() {
 #[test]
 fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
     let seq = TEST_CFG_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Use a long nested settings path to ensure Settings controls never clip at 920x620
+    // even after displaying the save feedback banner.
     let temp_dir = std::env::temp_dir().join(format!(
         "pmttm-desktop-ui-slicer-{}-{seq}",
         std::process::id()
     ));
-    let settings_path = temp_dir.join("desktop.json");
+    let nested = temp_dir
+        .join("very-long-profile-directory-name-segment-alpha")
+        .join("very-long-profile-directory-name-segment-beta")
+        .join("very-long-profile-directory-name-segment-gamma");
+    let settings_path = nested.join("desktop.json");
 
     let mut cfg =
         DesktopConfig::from_settings(DesktopSettings::default(), Some(settings_path.clone()));
@@ -484,7 +490,37 @@ fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
             .is_some()
     );
 
-    // Opening Settings at 920x620 keeps Save Settings and Close inside the viewport.
+    // Geometry-only .3mf (missing Metadata/Slic3r_PE.config) is also refused without a .ini.
+    fs::create_dir_all(&temp_dir).unwrap();
+    let geom_3mf = temp_dir.join("geom.3mf");
+    fs::write(&geom_3mf, b"not-a-prusa-project").unwrap();
+    harness
+        .state_mut()
+        .set_upload_path_for_test(geom_3mf.display().to_string());
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(
+                "Geometry-only .3mf (no embedded PrusaSlicer config): set a .ini in Settings first."
+            )
+            .is_some()
+    );
+    harness.get_by_label("Slice & Upload").click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(
+                "This .3mf contains geometry only (no embedded PrusaSlicer config). Set a PrusaSlicer config (.ini) in Settings first."
+            )
+            .is_some()
+    );
+
+    // Opening Settings at 920x620 keeps Save Settings and Close inside the viewport
+    // both BEFORE and AFTER saving with a long settings path feedback line.
+    harness
+        .state_mut()
+        .set_upload_path_for_test("/tmp/bracket.stl");
+    harness.run();
     harness.get_by_label("Settings").click();
     harness.run();
     let save_rect = harness.get_by_label("Save Settings").rect();
@@ -507,6 +543,19 @@ fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
 
     harness.get_by_label("Save Settings").click();
     harness.run();
+
+    // Verify footer controls remain fully inside 620px even with save feedback rendered!
+    let save_after = harness.get_by_label("Save Settings").rect();
+    let close_after = harness.get_by_label("Close").rect();
+    assert!(
+        save_after.bottom() <= 620.0,
+        "Save clipped after feedback: {save_after:?}"
+    );
+    assert!(
+        close_after.bottom() <= 620.0,
+        "Close clipped after feedback: {close_after:?}"
+    );
+
     harness.get_by_label("Close").click();
     harness.run();
 
@@ -526,6 +575,34 @@ fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
                 "PrusaSlicer -> .bgcode using core-one.ini (uploads only, never auto-starts)."
             )
             .is_some()
+    );
+
+    // Relaunch with an explicit CLI/env slicer override; saving an unrelated setting
+    // (chat profile) must preserve the launch override.
+    let mut ov_cfg = DesktopConfig::from_settings(reloaded, Some(settings_path.clone()));
+    ov_cfg.slicer_config_override = Some(std::path::PathBuf::from("/override/custom.ini"));
+    ov_cfg.offline_test = true;
+    let mut ov_app = PmttmApp::new(&eframe::egui::Context::default(), ov_cfg);
+    ov_app.set_status_for_test(sample_status());
+    let mut harness2 = Harness::builder()
+        .with_size(vec2(920.0, 620.0))
+        .build_ui_state(|ui, app: &mut PmttmApp| app.render_ui(ui), ov_app);
+    pmttm_chat_theme().apply(&harness2.ctx);
+    harness2.step();
+
+    harness2.get_by_label("Settings").click();
+    harness2.run();
+    let profile_input = harness2.get_by_label("Default Playtime profile");
+    profile_input.click();
+    profile_input.type_text("other-profile");
+    harness2.run();
+    harness2.get_by_label("Save Settings").click();
+    harness2.run();
+
+    assert_eq!(
+        harness2.state().effective_slicer_config(),
+        Some(std::path::Path::new("/override/custom.ini")),
+        "unrelated Settings save must not discard slicer launch override"
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
