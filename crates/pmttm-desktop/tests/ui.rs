@@ -607,3 +607,106 @@ fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
+    let mut status = sample_status();
+    status.printer.state = "PRINTING".into();
+    status.job = Some(ActiveJob {
+        id: 21,
+        state: "PRINTING".into(),
+        progress: 60.0,
+        time_remaining_s: Some(1260),
+        time_printing_s: Some(1800),
+        display_name: Some("Bracket_PLA_020.bgcode".into()),
+        file_name: None,
+        file_path: None,
+        size_bytes: None,
+    });
+
+    let mut harness = workbench(status);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().set_live_frame_for_test(&ctx, 1280, 720);
+    harness.set_size(vec2(1440.0, 900.0)).run();
+
+    // Normal mode: Fullscreen button sits inside the camera column, USB files and Chat are visible.
+    let fs_btn = harness.get_by_label("Fullscreen");
+    let files_hdr = harness.get_by_label("USB PRINT FILES");
+    assert!(fs_btn.rect().right() < files_hdr.rect().left());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_some());
+    assert!(harness.query_by_label("TELEMETRY & ACTIVE JOB").is_some());
+
+    // Enter fullscreen via button.
+    harness.get_by_label("Fullscreen").click();
+    harness.run();
+    assert!(harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("Exit Fullscreen").is_some());
+    assert!(harness.query_by_label("USB PRINT FILES").is_none());
+    assert!(harness.query_by_label("TELEMETRY & ACTIVE JOB").is_none());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_none());
+    // Emergency STOP and Pause remain visible and enabled in fullscreen!
+    assert!(
+        !harness
+            .get_by_label("STOP Print")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(!harness.get_by_label("Pause").accesskit_node().is_disabled());
+    // Camera card now spans the full width (Exit Fullscreen near right edge).
+    assert!(harness.get_by_label("Exit Fullscreen").rect().right() > 1350.0);
+    assert!(harness.get_by_label("Exit Fullscreen").rect().right() <= 1440.0);
+
+    // Works cleanly at narrow minimum viewport (920x620) too.
+    harness.set_size(vec2(920.0, 620.0)).run();
+    assert!(harness.get_by_label("Exit Fullscreen").rect().right() <= 920.0);
+
+    // Escape exits fullscreen and restores Chat dock, USB files, and telemetry card.
+    harness.key_press(eframe::egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("Fullscreen").is_some());
+    assert!(harness.query_by_label("USB PRINT FILES").is_some());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_some());
+    assert!(harness.query_by_label("TELEMETRY & ACTIVE JOB").is_some());
+
+    // Pressing F toggles fullscreen on, and clicking Chat exits fullscreen with Chat open.
+    harness.key_press(eframe::egui::Key::F);
+    harness.run();
+    assert!(harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_none());
+
+    harness.get_by_label("Chat").click();
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_some());
+
+    // Entering fullscreen and clicking Ask Chat: inspect exits fullscreen and opens Chat.
+    harness.get_by_label("Fullscreen").click();
+    harness.run();
+    assert!(harness.state().is_camera_fullscreen());
+    harness.get_by_label("Ask Chat: inspect").click();
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("OPERATOR CHAT").is_some());
+
+    // Typing 'f' into a focused text field must NOT trigger camera fullscreen.
+    let profile_input = harness.get_by_label("Playtime profile");
+    profile_input.click();
+    profile_input.type_text("fast-vl");
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+
+    // Entering fullscreen and clicking Recorded Runs exits fullscreen and switches tabs.
+    harness.get_by_label("Fullscreen").click();
+    harness.run();
+    assert!(harness.state().is_camera_fullscreen());
+    harness.get_by_label("Recorded Runs (0)").click();
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+    assert!(harness.query_by_label("RECORDED PRINT RUNS").is_some());
+
+    // While on Recorded Runs, pressing F does not pull back into fullscreen camera.
+    harness.key_press(eframe::egui::Key::F);
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+}

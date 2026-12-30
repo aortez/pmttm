@@ -201,6 +201,9 @@ pub struct PmttmApp {
     runs: Vec<RunMetadata>,
 
     camera_live: bool,
+    camera_fullscreen: bool,
+    restore_windowed_on_exit: bool,
+    last_viewport_fullscreen: Option<bool>,
     live_texture: Option<TextureHandle>,
     live_frame_meta: Option<(u32, u32, usize)>,
     live_camera_error: Option<String>,
@@ -263,6 +266,9 @@ impl PmttmApp {
             files_error: None,
             runs: Vec::new(),
             camera_live: config.camera_live,
+            camera_fullscreen: false,
+            restore_windowed_on_exit: false,
+            last_viewport_fullscreen: None,
             live_texture: None,
             live_frame_meta: None,
             live_camera_error: None,
@@ -334,6 +340,47 @@ impl PmttmApp {
 
     pub fn set_tab(&mut self, tab: WorkbenchTab) {
         self.tab = tab;
+        if tab != WorkbenchTab::Live {
+            self.camera_fullscreen = false;
+            self.restore_windowed_on_exit = false;
+        }
+    }
+
+    pub fn is_camera_fullscreen(&self) -> bool {
+        self.camera_fullscreen
+    }
+
+    pub fn set_live_frame_for_test(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        let img = DecodedImage {
+            rgba: vec![42u8; (width * height * 4) as usize],
+            width,
+            height,
+            bytes_len: (width * height) as usize,
+            captured_ms: 0,
+        };
+        self.live_frame_meta = Some((width, height, img.bytes_len));
+        update_or_upload_texture(ctx, &mut self.live_texture, "pmttm_live_camera", &img);
+    }
+
+    fn set_camera_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        if self.camera_fullscreen == fullscreen {
+            return;
+        }
+        if fullscreen {
+            let already_os_fs = ctx.input(|i| i.viewport().fullscreen) == Some(true);
+            self.tab = WorkbenchTab::Live;
+            self.camera_fullscreen = true;
+            self.restore_windowed_on_exit = !already_os_fs;
+            if !already_os_fs {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+        } else {
+            self.camera_fullscreen = false;
+            if self.restore_windowed_on_exit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            self.restore_windowed_on_exit = false;
+        }
     }
 
     pub fn chat_dock_mut(&mut self) -> &mut ChatDock {
@@ -591,6 +638,8 @@ impl PmttmApp {
                                 )
                                 .clicked()
                             {
+                                let ctx = ui.ctx().clone();
+                                self.set_camera_fullscreen(&ctx, false);
                                 self.chat.queue_prompt(format!(
                                     "A print-health alert fired ({tag} · {}): {}. Inspect the live Buddy3D camera with look and check get_status to advise whether to pause or continue.",
                                     alert.kind, alert.message
@@ -658,7 +707,8 @@ impl PmttmApp {
         ui.separator();
 
         // Chat drawer toggle pill
-        let chat_label = if self.chat.open {
+        let chat_visible = self.chat.open && !self.camera_fullscreen;
+        let chat_label = if chat_visible {
             "Chat".to_owned()
         } else if let Some(live) = self.chat.live_status() {
             format!("Chat ({live})")
@@ -667,10 +717,20 @@ impl PmttmApp {
         } else {
             "Chat".to_owned()
         };
-        if ui.selectable_label(self.chat.open, chat_label).clicked() {
-            self.chat.open = !self.chat.open;
-            self.settings.chat_open = self.chat.open;
-            self.persist_settings_quietly();
+        if ui.selectable_label(chat_visible, chat_label).clicked() {
+            if self.camera_fullscreen {
+                let ctx = ui.ctx().clone();
+                self.set_camera_fullscreen(&ctx, false);
+                if !self.chat.open {
+                    self.chat.open = true;
+                    self.settings.chat_open = true;
+                    self.persist_settings_quietly();
+                }
+            } else {
+                self.chat.open = !self.chat.open;
+                self.settings.chat_open = self.chat.open;
+                self.persist_settings_quietly();
+            }
         }
         ui.separator();
 
@@ -678,6 +738,8 @@ impl PmttmApp {
             .selectable_label(self.tab == WorkbenchTab::Live, "Live Workbench")
             .clicked()
         {
+            let ctx = ui.ctx().clone();
+            self.set_camera_fullscreen(&ctx, false);
             self.tab = WorkbenchTab::Live;
         }
         let runs_label = format!("Recorded Runs ({})", self.runs.len());
@@ -685,6 +747,8 @@ impl PmttmApp {
             .selectable_label(self.tab == WorkbenchTab::Runs, runs_label)
             .clicked()
         {
+            let ctx = ui.ctx().clone();
+            self.set_camera_fullscreen(&ctx, false);
             self.tab = WorkbenchTab::Runs;
             self.send_cmd(UiCommand::RefreshRuns);
         }
@@ -871,26 +935,89 @@ impl PmttmApp {
     }
 
     fn render_camera_card(&mut self, ui: &mut Ui) {
+        self.render_camera_panel(ui, false);
+    }
+
+    fn render_camera_fullscreen(&mut self, ui: &mut Ui) {
+        self.render_camera_panel(ui, true);
+    }
+
+    fn render_camera_panel(&mut self, ui: &mut Ui, fullscreen: bool) {
+        let mut toggle_fullscreen = false;
+        let ctx = ui.ctx().clone();
+
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("BUDDY3D CAMERA")
-                        .font(FontId::monospace(11.5))
-                        .strong()
-                        .color(TEAL),
-                );
-                if let Some((w, h, bytes)) = self.live_frame_meta {
-                    ui.label(
-                        RichText::new(format!("· {w}×{h} · {:.0} KB", bytes as f64 / 1024.0))
-                            .font(FontId::monospace(10.5))
-                            .color(INK_MUTED),
-                    );
-                }
-            });
+            if fullscreen {
+                ui.set_min_height(ui.available_height());
+            }
+
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), ui.spacing().interact_size.y.min(26.0)),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let (btn_text, tip) = if fullscreen {
+                        ("Exit Fullscreen", "Exit camera fullscreen (Esc, F, or F11)")
+                    } else {
+                        ("Fullscreen", "Expand camera feed to full screen (F or F11)")
+                    };
+                    if ui.small_button(btn_text).on_hover_text(tip).clicked() {
+                        toggle_fullscreen = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("BUDDY3D CAMERA")
+                                .font(FontId::monospace(11.5))
+                                .strong()
+                                .color(TEAL),
+                        );
+                        if let Some((w, h, bytes)) = self.live_frame_meta {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "· {w}×{h} · {:.0} KB",
+                                        bytes as f64 / 1024.0
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .color(INK_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if fullscreen
+                            && let Some(job) = self.status.as_ref().and_then(|s| s.job.as_ref())
+                        {
+                            let name = job
+                                .display_name
+                                .as_deref()
+                                .or(job.file_name.as_deref())
+                                .unwrap_or("Active print");
+                            let rem = job.time_remaining_s.unwrap_or(0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "· {name} ({:.1}% · {}m {:02}s left)",
+                                        job.progress,
+                                        rem / 60,
+                                        rem % 60
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .color(EMERALD),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                },
+            );
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().button_padding = vec2(7.0, 4.0);
-                let toggle = if self.camera_live { "Live: ON" } else { "Live: OFF" };
+                let toggle = if self.camera_live {
+                    "Live: ON"
+                } else {
+                    "Live: OFF"
+                };
                 if ui.selectable_label(self.camera_live, toggle).clicked() {
                     self.camera_live = !self.camera_live;
                     self.settings.camera_live = self.camera_live;
@@ -906,6 +1033,9 @@ impl PmttmApp {
                     .on_hover_text("Insert a camera inspection prompt into Operator Chat")
                     .clicked()
                 {
+                    if fullscreen {
+                        toggle_fullscreen = true;
+                    }
                     self.chat.queue_prompt(
                         "Inspect the current Buddy3D camera view with look and check get_status — tell me if the build plate is clear (use inspect_bed if the gantry blocks the center) or how the active print looks."
                             .into(),
@@ -933,22 +1063,32 @@ impl PmttmApp {
             });
 
             ui.add_space(6.0);
-            let avail_w = ui.available_width();
-            let view_h = (avail_w * 9.0 / 16.0).min(440.0);
-            let desired = vec2(avail_w, view_h);
+            let desired = if fullscreen {
+                ui.available_size().max(vec2(160.0, 120.0))
+            } else {
+                let avail_w = ui.available_width();
+                let view_h = (avail_w * 9.0 / 16.0).min(440.0);
+                vec2(avail_w, view_h)
+            };
+
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(6), BG_INSET);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, BORDER_SUBTLE),
+                StrokeKind::Inside,
+            );
 
             if let Some(tex) = &self.live_texture {
-                ui.add_sized(desired, egui::Image::new(tex).shrink_to_fit());
+                let sz = tex.size_vec2();
+                if sz.x > 0.0 && sz.y > 0.0 {
+                    let scale = (rect.width() / sz.x).min(rect.height() / sz.y);
+                    let img_rect = egui::Rect::from_center_size(rect.center(), sz * scale);
+                    egui::Image::new(tex).paint_at(ui, img_rect);
+                }
             } else {
-                let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, CornerRadius::same(6), BG_INSET);
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, BORDER_SUBTLE),
-                    StrokeKind::Inside,
-                );
                 let msg = if !self.camera_live {
                     "Live camera paused — click Live: OFF to resume"
                 } else if let Some(err) = &self.live_camera_error {
@@ -963,8 +1103,30 @@ impl PmttmApp {
                     FontId::proportional(13.0),
                     INK_MUTED,
                 );
+                if fullscreen {
+                    painter.text(
+                        rect.center() + vec2(0.0, 22.0),
+                        Align2::CENTER_CENTER,
+                        "Double-click or press Esc to exit fullscreen",
+                        FontId::monospace(11.0),
+                        INK_MUTED,
+                    );
+                }
+            }
+
+            let resp = resp.on_hover_text(if fullscreen {
+                "Double-click to exit fullscreen (Esc, F, or F11)"
+            } else {
+                "Double-click to expand camera feed to full screen (F or F11)"
+            });
+            if resp.double_clicked() {
+                toggle_fullscreen = true;
             }
         });
+
+        if toggle_fullscreen {
+            self.set_camera_fullscreen(&ctx, !fullscreen);
+        }
     }
 
     fn render_job_and_temps_card(&mut self, ui: &mut Ui) {
@@ -1654,11 +1816,37 @@ impl PmttmApp {
             pmttm_chat_theme().apply(&ctx);
             self.theme_applied = true;
         }
+        let os_fs = ctx.input(|i| i.viewport().fullscreen);
+        if self.camera_fullscreen
+            && self.last_viewport_fullscreen == Some(true)
+            && os_fs == Some(false)
+        {
+            self.camera_fullscreen = false;
+            self.restore_windowed_on_exit = false;
+        }
+        self.last_viewport_fullscreen = os_fs;
+
+        if !self.settings_open && !ctx.egui_wants_keyboard_input() {
+            let (esc_pressed, toggle_pressed) = ctx.input(|i| {
+                let no_mods = !i.modifiers.any();
+                let esc = i.key_pressed(egui::Key::Escape);
+                let toggle =
+                    no_mods && (i.key_pressed(egui::Key::F11) || i.key_pressed(egui::Key::F));
+                (esc, toggle)
+            });
+            if self.camera_fullscreen && esc_pressed {
+                self.set_camera_fullscreen(&ctx, false);
+            } else if self.tab == WorkbenchTab::Live && toggle_pressed {
+                self.set_camera_fullscreen(&ctx, !self.camera_fullscreen);
+            }
+        }
+
         if let Some(worker) = &self.worker {
             worker.mark_ui_active(self.tab == WorkbenchTab::Live);
         }
         self.drain_worker_events(&ctx);
-        if !self.chat.open {
+        let show_chat = self.chat.open && !self.camera_fullscreen;
+        if !show_chat {
             self.chat.poll_background(&ctx);
         }
 
@@ -1673,7 +1861,7 @@ impl PmttmApp {
                 self.render_top_bar(ui);
             });
 
-        if self.chat.open {
+        if show_chat {
             let daemon_url = self.daemon_url.clone();
             let was_open = self.chat.open;
             // Leave room for both workbench columns as the window narrows.
@@ -1707,13 +1895,21 @@ impl PmttmApp {
             }
         }
 
+        let central_margin = if self.camera_fullscreen {
+            Margin::same(8)
+        } else {
+            Margin::same(WORKBENCH_MARGIN)
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
-                    .inner_margin(Margin::same(WORKBENCH_MARGIN)),
+                    .inner_margin(central_margin),
             )
             .show_inside(ui, |ui| match self.tab {
+                WorkbenchTab::Live if self.camera_fullscreen => {
+                    self.render_camera_fullscreen(ui);
+                }
                 WorkbenchTab::Live => self.render_live_workbench(ui),
                 WorkbenchTab::Runs => self.render_runs_tab(ui),
             });
