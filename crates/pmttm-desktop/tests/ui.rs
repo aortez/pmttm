@@ -220,7 +220,8 @@ fn desktop_workbench_renders_live_and_runs_tabs_with_chat_dock() {
     harness.step();
     assert!(harness.state_mut().chat_dock_mut().open);
 
-    harness.state_mut().set_tab(WorkbenchTab::Runs);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().set_tab(&ctx, WorkbenchTab::Runs);
     harness.step();
     assert!(harness.query_by_label("Open review").is_some());
     assert!(harness.query_by_label("Ask Chat to review").is_some());
@@ -610,6 +611,8 @@ fn slice_and_upload_button_and_slicer_settings_work_at_min_viewport() {
 
 #[test]
 fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
+    let long_job_name =
+        "MouseBridgeD03_SuperLongRevisionIdentifier_PLA_04HF_020_SmoothPEI_Batch99.bgcode";
     let mut status = sample_status();
     status.printer.state = "PRINTING".into();
     status.job = Some(ActiveJob {
@@ -618,13 +621,13 @@ fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
         progress: 60.0,
         time_remaining_s: Some(1260),
         time_printing_s: Some(1800),
-        display_name: Some("Bracket_PLA_020.bgcode".into()),
+        display_name: Some(long_job_name.into()),
         file_name: None,
         file_path: None,
         size_bytes: None,
     });
 
-    let mut harness = workbench(status);
+    let mut harness = workbench(status.clone());
     let ctx = harness.ctx.clone();
     harness.state_mut().set_live_frame_for_test(&ctx, 1280, 720);
     harness.set_size(vec2(1440.0, 900.0)).run();
@@ -656,9 +659,31 @@ fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
     assert!(harness.get_by_label("Exit Fullscreen").rect().right() > 1350.0);
     assert!(harness.get_by_label("Exit Fullscreen").rect().right() <= 1440.0);
 
-    // Works cleanly at narrow minimum viewport (920x620) too.
+    // At minimum viewport (920x620) with an 80-char job name, progress+ETA and
+    // Exit Fullscreen stay fully visible (filename truncates on the left).
     harness.set_size(vec2(920.0, 620.0)).run();
-    assert!(harness.get_by_label("Exit Fullscreen").rect().right() <= 920.0);
+    let exit_rect = harness.get_by_label("Exit Fullscreen").rect();
+    let prog_rect = harness.get_by_label("60.0% · 21m 00s left").rect();
+    assert!(exit_rect.right() <= 920.0);
+    assert!(prog_rect.right() <= exit_rect.left());
+
+    // Unavailable ETA omits "0m 00s left" instead of implying imminent completion.
+    status.job.as_mut().unwrap().time_remaining_s = None;
+    harness.state_mut().set_status_for_test(status);
+    harness.run();
+    assert!(harness.query_by_label("60.0%").is_some());
+    assert!(harness.query_by_label("60.0% · 0m 00s left").is_none());
+
+    // Opening Settings blocks Esc/F/F11 from altering camera fullscreen.
+    harness.get_by_label("Settings").click();
+    harness.run();
+    harness.key_press(eframe::egui::Key::Escape);
+    harness.key_press(eframe::egui::Key::F);
+    harness.key_press(eframe::egui::Key::F11);
+    harness.run();
+    assert!(harness.state().is_camera_fullscreen());
+    harness.get_by_label("Close").click();
+    harness.run();
 
     // Escape exits fullscreen and restores Chat dock, USB files, and telemetry card.
     harness.key_press(eframe::egui::Key::Escape);
@@ -689,12 +714,85 @@ fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
     assert!(!harness.state().is_camera_fullscreen());
     assert!(harness.query_by_label("OPERATOR CHAT").is_some());
 
-    // Typing 'f' into a focused text field must NOT trigger camera fullscreen.
+    // Explicit F and F11 Key events while a text field has keyboard focus must NOT
+    // trigger camera fullscreen.
     let profile_input = harness.get_by_label("Playtime profile");
     profile_input.click();
-    profile_input.type_text("fast-vl");
+    harness.run();
+    assert!(
+        harness.ctx.egui_wants_keyboard_input(),
+        "expected Playtime profile text field to hold keyboard focus"
+    );
+    harness.key_press(eframe::egui::Key::F);
+    harness.key_press(eframe::egui::Key::F11);
     harness.run();
     assert!(!harness.state().is_camera_fullscreen());
+
+    // Double-clicking the camera viewport toggles fullscreen on and back off.
+    let cam_hdr = harness.get_by_label("BUDDY3D CAMERA").rect();
+    let cam_click_pt = eframe::egui::pos2(cam_hdr.left() + 80.0, cam_hdr.bottom() + 90.0);
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerMoved(cam_click_pt));
+    for _ in 0..2 {
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: cam_click_pt,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: cam_click_pt,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+    }
+    harness.run();
+    assert!(
+        harness.state().is_camera_fullscreen(),
+        "double-clicking camera feed should enter fullscreen"
+    );
+
+    // Double-clicking again exits fullscreen.
+    let fs_hdr = harness.get_by_label("BUDDY3D CAMERA").rect();
+    let fs_click_pt = eframe::egui::pos2(fs_hdr.left() + 120.0, fs_hdr.bottom() + 120.0);
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerMoved(fs_click_pt));
+    for _ in 0..2 {
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: fs_click_pt,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: fs_click_pt,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+    }
+    harness.run();
+    assert!(
+        !harness.state().is_camera_fullscreen(),
+        "double-clicking fullscreen camera feed should exit fullscreen"
+    );
 
     // Entering fullscreen and clicking Recorded Runs exits fullscreen and switches tabs.
     harness.get_by_label("Fullscreen").click();
@@ -709,4 +807,350 @@ fn camera_fullscreen_toggle_expands_feed_preserves_stop_and_restores_layout() {
     harness.key_press(eframe::egui::Key::F);
     harness.run();
     assert!(!harness.state().is_camera_fullscreen());
+}
+
+#[test]
+fn camera_fullscreen_ignores_repeat_and_modified_keys_and_reconciles_delayed_viewport_acks() {
+    use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, ViewportCommand, ViewportId, pos2};
+
+    let ctx = eframe::egui::Context::default();
+    let mut app = PmttmApp::new(
+        &ctx,
+        DesktopConfig {
+            offline_test: true,
+            ..Default::default()
+        },
+    );
+    app.set_status_for_test(sample_status());
+
+    let run_frame = |app: &mut PmttmApp,
+                     os_fs: Option<bool>,
+                     events: Vec<Event>,
+                     frame_modifiers: Modifiers|
+     -> Vec<ViewportCommand> {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            modifiers: frame_modifiers,
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .fullscreen = os_fs;
+        let out = ctx.run_ui(raw, |ui| app.render_ui(ui));
+        out.viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+
+    // Initial settle (windowed).
+    let _ = run_frame(&mut app, Some(false), vec![], Modifiers::NONE);
+    assert!(!app.is_camera_fullscreen());
+
+    // 1. Ctrl+F where Ctrl was released in the same frame (frame modifiers NONE,
+    //    key event carries CTRL) must NOT trigger fullscreen.
+    let cmds = run_frame(
+        &mut app,
+        Some(false),
+        vec![
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            },
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(!app.is_camera_fullscreen());
+    assert!(!cmds.contains(&ViewportCommand::Fullscreen(true)));
+
+    // 2. Fresh F enters fullscreen and emits Fullscreen(true); held autorepeat F
+    //    (while F remains in keys_down) must NOT toggle back out!
+    let cmds = run_frame(
+        &mut app,
+        Some(false),
+        vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(true)));
+
+    for _ in 0..3 {
+        let cmds = run_frame(
+            &mut app,
+            Some(true),
+            vec![Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(
+            app.is_camera_fullscreen(),
+            "held repeat Key::F should not toggle fullscreen"
+        );
+        assert!(!cmds.contains(&ViewportCommand::Fullscreen(false)));
+    }
+    let _ = run_frame(
+        &mut app,
+        Some(true),
+        vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+
+    // Fresh F11 exits fullscreen once; subsequent held autorepeat F11 must NOT re-enter!
+    let cmds = run_frame(
+        &mut app,
+        Some(true),
+        vec![Event::Key {
+            key: Key::F11,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(!app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(false)));
+
+    for _ in 0..3 {
+        let cmds = run_frame(
+            &mut app,
+            Some(false),
+            vec![Event::Key {
+                key: Key::F11,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(
+            !app.is_camera_fullscreen(),
+            "held repeat Key::F11 should not re-enter fullscreen"
+        );
+        assert!(!cmds.contains(&ViewportCommand::Fullscreen(true)));
+    }
+    let _ = run_frame(
+        &mut app,
+        Some(false),
+        vec![Event::Key {
+            key: Key::F11,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+
+    // Re-enter fullscreen and confirm before testing delayed native ack race (N2).
+    let cmds = run_frame(
+        &mut app,
+        Some(false),
+        vec![
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(true)));
+    let _ = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+
+    // 3. Delayed native ack race (N2): Esc sends Fullscreen(false), then user
+    //    presses F before the OS confirms windowed mode; even if an extra stale
+    //    Some(true) frame renders before the delayed Some(false) ack arrives,
+    //    camera_fullscreen stays true and a later exit still restores windowed.
+    let cmds = run_frame(
+        &mut app,
+        Some(true),
+        vec![
+            Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(!app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(false)));
+
+    // Re-enter fullscreen while OS still reports stale Some(true).
+    let cmds = run_frame(
+        &mut app,
+        Some(true),
+        vec![
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(true)));
+
+    // Extra stale Some(true) frame before OS emits the delayed windowed ack.
+    let _ = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+    assert!(app.is_camera_fullscreen());
+
+    // Delayed windowed confirmation arrives from the earlier Esc.
+    let _ = run_frame(&mut app, Some(false), vec![], Modifiers::NONE);
+    assert!(
+        app.is_camera_fullscreen(),
+        "delayed native windowed ack must not cancel re-entered fullscreen"
+    );
+
+    // OS settles back to fullscreen, then external WM exit clears camera_fullscreen.
+    let _ = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+    let _ = run_frame(&mut app, Some(false), vec![], Modifiers::NONE);
+    assert!(
+        !app.is_camera_fullscreen(),
+        "external OS fullscreen exit should sync camera_fullscreen off"
+    );
+
+    // Re-enter fullscreen, confirm, then programmatic set_tab(Runs) exits and
+    // restores windowed mode cleanly (S2).
+    let cmds = run_frame(
+        &mut app,
+        Some(false),
+        vec![
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(true)));
+    let _ = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+    app.set_tab(&ctx, WorkbenchTab::Runs);
+    let cmds = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+    assert!(!app.is_camera_fullscreen());
+    assert!(cmds.contains(&ViewportCommand::Fullscreen(false)));
+    let _ = run_frame(&mut app, Some(false), vec![], Modifiers::NONE);
+
+    // 4. Pre-existing WM fullscreen: entering and exiting camera fullscreen must
+    //    NOT send Fullscreen(false) to disturb the user's WM fullscreen state.
+    app.set_tab(&ctx, WorkbenchTab::Live);
+    let _ = run_frame(&mut app, Some(true), vec![], Modifiers::NONE);
+    let cmds = run_frame(
+        &mut app,
+        Some(true),
+        vec![
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(app.is_camera_fullscreen());
+    assert!(!cmds.contains(&ViewportCommand::Fullscreen(true)));
+
+    let cmds = run_frame(
+        &mut app,
+        Some(true),
+        vec![
+            Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    assert!(!app.is_camera_fullscreen());
+    assert!(!cmds.contains(&ViewportCommand::Fullscreen(false)));
 }

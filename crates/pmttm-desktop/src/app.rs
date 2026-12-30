@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Layout, Margin, Pos2, RichText,
@@ -21,6 +22,7 @@ use crate::settings::DesktopSettings;
 use crate::worker::{DaemonWorker, DecodedImage, UiCommand, WorkerEvent};
 
 const MAX_TEMP_HISTORY: usize = 120;
+const OS_FULLSCREEN_ACK_TTL: Duration = Duration::from_secs(2);
 const WORKBENCH_MARGIN: i8 = 12;
 const MIN_CAMERA_WIDTH: f32 = 320.0;
 const MIN_FILES_WIDTH: f32 = 280.0;
@@ -203,6 +205,7 @@ pub struct PmttmApp {
     camera_live: bool,
     camera_fullscreen: bool,
     restore_windowed_on_exit: bool,
+    pending_os_transitions: VecDeque<(bool, Instant)>,
     last_viewport_fullscreen: Option<bool>,
     live_texture: Option<TextureHandle>,
     live_frame_meta: Option<(u32, u32, usize)>,
@@ -268,6 +271,7 @@ impl PmttmApp {
             camera_live: config.camera_live,
             camera_fullscreen: false,
             restore_windowed_on_exit: false,
+            pending_os_transitions: VecDeque::new(),
             last_viewport_fullscreen: None,
             live_texture: None,
             live_frame_meta: None,
@@ -338,12 +342,11 @@ impl PmttmApp {
         self.runs = runs;
     }
 
-    pub fn set_tab(&mut self, tab: WorkbenchTab) {
-        self.tab = tab;
+    pub fn set_tab(&mut self, ctx: &egui::Context, tab: WorkbenchTab) {
         if tab != WorkbenchTab::Live {
-            self.camera_fullscreen = false;
-            self.restore_windowed_on_exit = false;
+            self.set_camera_fullscreen(ctx, false);
         }
+        self.tab = tab;
     }
 
     pub fn is_camera_fullscreen(&self) -> bool {
@@ -366,20 +369,41 @@ impl PmttmApp {
         if self.camera_fullscreen == fullscreen {
             return;
         }
+        let now = Instant::now();
+        self.prune_expired_os_transitions(now);
         if fullscreen {
-            let already_os_fs = ctx.input(|i| i.viewport().fullscreen) == Some(true);
+            let os_fs = ctx.input(|i| i.viewport().fullscreen);
+            let pending_exit = self
+                .pending_os_transitions
+                .back()
+                .is_some_and(|(target, _)| !*target);
+            // Only treat an observed OS fullscreen state as WM-owned when we
+            // are not awaiting confirmation of our own prior windowed exit.
+            let wm_already_fullscreen = os_fs == Some(true) && !pending_exit;
             self.tab = WorkbenchTab::Live;
             self.camera_fullscreen = true;
-            self.restore_windowed_on_exit = !already_os_fs;
-            if !already_os_fs {
+            self.restore_windowed_on_exit = !wm_already_fullscreen;
+            if !wm_already_fullscreen {
+                self.pending_os_transitions.push_back((true, now));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
         } else {
             self.camera_fullscreen = false;
             if self.restore_windowed_on_exit {
+                self.pending_os_transitions.push_back((false, now));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             self.restore_windowed_on_exit = false;
+        }
+    }
+
+    fn prune_expired_os_transitions(&mut self, now: Instant) {
+        while let Some((_, sent_at)) = self.pending_os_transitions.front() {
+            if now.saturating_duration_since(*sent_at) > OS_FULLSCREEN_ACK_TTL {
+                self.pending_os_transitions.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -952,6 +976,21 @@ impl PmttmApp {
                 ui.set_min_height(ui.available_height());
             }
 
+            let active_job_header = if fullscreen {
+                self.status.as_ref().and_then(|s| s.job.as_ref()).map(|job| {
+                    let name = job
+                        .display_name
+                        .as_deref()
+                        .or(job.file_name.as_deref())
+                        .unwrap_or("Active print")
+                        .to_owned();
+                    let progress = format_job_progress(job.progress, job.time_remaining_s);
+                    (name, progress)
+                })
+            } else {
+                None
+            };
+
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), ui.spacing().interact_size.y.min(26.0)),
                 Layout::right_to_left(Align::Center),
@@ -963,6 +1002,15 @@ impl PmttmApp {
                     };
                     if ui.small_button(btn_text).on_hover_text(tip).clicked() {
                         toggle_fullscreen = true;
+                    }
+                    // Reserve progress + ETA on the right before truncating long
+                    // job filenames on the left so progress stays legible at 920px.
+                    if let Some((_, progress)) = &active_job_header {
+                        ui.label(
+                            RichText::new(progress)
+                                .font(FontId::monospace(10.5))
+                                .color(EMERALD),
+                        );
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(
@@ -984,28 +1032,16 @@ impl PmttmApp {
                                 .truncate(),
                             );
                         }
-                        if fullscreen
-                            && let Some(job) = self.status.as_ref().and_then(|s| s.job.as_ref())
-                        {
-                            let name = job
-                                .display_name
-                                .as_deref()
-                                .or(job.file_name.as_deref())
-                                .unwrap_or("Active print");
-                            let rem = job.time_remaining_s.unwrap_or(0);
+                        if let Some((name, _)) = &active_job_header {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "· {name} ({:.1}% · {}m {:02}s left)",
-                                        job.progress,
-                                        rem / 60,
-                                        rem % 60
-                                    ))
-                                    .font(FontId::monospace(10.5))
-                                    .color(EMERALD),
+                                    RichText::new(format!("· {name}"))
+                                        .font(FontId::monospace(10.5))
+                                        .color(INK_SECONDARY),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(name);
                         }
                     });
                 },
@@ -1150,15 +1186,10 @@ impl PmttmApp {
                     ui.add(
                         egui::Label::new(RichText::new(name).strong().color(INK_PRIMARY)).wrap(),
                     );
-                    let rem = job.time_remaining_s.unwrap_or(0);
-                    let progress = RichText::new(format!(
-                        "{:.1}% · {}m {:02}s left",
-                        job.progress,
-                        rem / 60,
-                        rem % 60
-                    ))
-                    .font(FontId::monospace(11.5))
-                    .color(EMERALD);
+                    let progress =
+                        RichText::new(format_job_progress(job.progress, job.time_remaining_s))
+                            .font(FontId::monospace(11.5))
+                            .color(EMERALD);
                     let frac = (job.progress as f32 / 100.0).clamp(0.0, 1.0);
                     ui.add(egui::ProgressBar::new(frac).text(progress));
                     ui.add_space(6.0);
@@ -1816,22 +1847,58 @@ impl PmttmApp {
             pmttm_chat_theme().apply(&ctx);
             self.theme_applied = true;
         }
+        // Reconcile native fullscreen state against our ordered queue of
+        // pending viewport transitions so delayed OS confirmations never cancel
+        // a newer user request. Note: on X11 winit caches fullscreen internally
+        // rather than reading external WM _NET_WM_STATE changes, so Exit
+        // Fullscreen / Esc / F remain available to recover layout explicitly.
+        let now = Instant::now();
+        self.prune_expired_os_transitions(now);
         let os_fs = ctx.input(|i| i.viewport().fullscreen);
-        if self.camera_fullscreen
-            && self.last_viewport_fullscreen == Some(true)
-            && os_fs == Some(false)
+        if os_fs != self.last_viewport_fullscreen
+            && let Some(new_fs) = os_fs
         {
-            self.camera_fullscreen = false;
-            self.restore_windowed_on_exit = false;
+            if self
+                .pending_os_transitions
+                .front()
+                .is_some_and(|(target, _)| *target == new_fs)
+            {
+                self.pending_os_transitions.pop_front();
+            } else if self.pending_os_transitions.is_empty()
+                && self.camera_fullscreen
+                && self.last_viewport_fullscreen == Some(true)
+                && !new_fs
+            {
+                self.camera_fullscreen = false;
+                self.restore_windowed_on_exit = false;
+            }
         }
         self.last_viewport_fullscreen = os_fs;
 
         if !self.settings_open && !ctx.egui_wants_keyboard_input() {
+            // Inspect individual non-repeat key events with event-level
+            // modifiers so holding F/F11 does not thrash fullscreen and
+            // same-frame Ctrl+F / Ctrl release cannot fire an unmodified F.
             let (esc_pressed, toggle_pressed) = ctx.input(|i| {
-                let no_mods = !i.modifiers.any();
-                let esc = i.key_pressed(egui::Key::Escape);
-                let toggle =
-                    no_mods && (i.key_pressed(egui::Key::F11) || i.key_pressed(egui::Key::F));
+                let mut esc = false;
+                let mut toggle = false;
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = ev
+                        && !modifiers.any()
+                    {
+                        if *key == egui::Key::Escape {
+                            esc = true;
+                        } else if matches!(*key, egui::Key::F | egui::Key::F11) {
+                            toggle = true;
+                        }
+                    }
+                }
                 (esc, toggle)
             });
             if self.camera_fullscreen && esc_pressed {
@@ -2187,6 +2254,13 @@ impl PmttmApp {
 impl eframe::App for PmttmApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
+    }
+}
+
+fn format_job_progress(progress: f64, time_remaining_s: Option<u64>) -> String {
+    match time_remaining_s {
+        Some(rem) => format!("{progress:.1}% · {}m {:02}s left", rem / 60, rem % 60),
+        None => format!("{progress:.1}%"),
     }
 }
 
