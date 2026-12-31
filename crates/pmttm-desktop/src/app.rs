@@ -365,6 +365,14 @@ impl PmttmApp {
         update_or_upload_texture(ctx, &mut self.live_texture, "pmttm_live_camera", &img);
     }
 
+    pub fn set_live_camera_error_for_test(&mut self, err: Option<String>) {
+        self.live_camera_error = err;
+    }
+
+    pub fn set_status_error_for_test(&mut self, err: Option<String>) {
+        self.status_error = err;
+    }
+
     fn set_camera_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
         if self.camera_fullscreen == fullscreen {
             return;
@@ -502,7 +510,9 @@ impl PmttmApp {
             match ev {
                 WorkerEvent::Status(Ok(st)) => {
                     let st = *st;
-                    if let (Some(n), Some(b)) = (st.printer.temp_nozzle, st.printer.temp_bed) {
+                    if st.printer_reachable
+                        && let (Some(n), Some(b)) = (st.printer.temp_nozzle, st.printer.temp_bed)
+                    {
                         if self.temp_history.len() >= MAX_TEMP_HISTORY {
                             self.temp_history.pop_front();
                         }
@@ -600,11 +610,15 @@ impl PmttmApp {
         ui.horizontal(|ui| self.render_navigation(ui));
         ui.add(egui::Separator::default().spacing(1.0));
 
-        let state_str = self
-            .status
-            .as_ref()
-            .map(|s| s.printer.normalized_state())
-            .unwrap_or_else(|| "CONNECTING".into());
+        let state_str = if self.status_error.is_some() {
+            "OFFLINE".into()
+        } else {
+            match &self.status {
+                Some(s) if !s.printer_reachable => "OFFLINE".into(),
+                Some(s) => s.printer.normalized_state(),
+                None => "CONNECTING".into(),
+            }
+        };
         // Lay out the controls first. Only telemetry can scroll if space runs out.
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), ui.spacing().interact_size.y),
@@ -692,12 +706,24 @@ impl PmttmApp {
 
         if let Some(err) = &self.status_error {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("pmttmd unreachable ({}): {err}", self.daemon_url))
-                    .size(11.5)
-                    .color(ROSE),
-            );
-        } else if let Some((ok, msg)) = self.action_banner.clone() {
+            let msg = format!("pmttmd unreachable ({}): {err}", self.daemon_url);
+            ui.add(egui::Label::new(RichText::new(&msg).size(11.5).color(ROSE)).truncate())
+                .on_hover_text(&msg);
+        } else if let Some(st) = &self.status
+            && !st.printer_reachable
+        {
+            ui.add_space(4.0);
+            let last_state = st.printer.normalized_state();
+            let msg = match &st.last_printer_error {
+                Some(err) => format!("Printer offline (last seen {last_state}): {err}"),
+                None => format!(
+                    "Printer offline (last seen {last_state}) — check printer power and network"
+                ),
+            };
+            ui.add(egui::Label::new(RichText::new(&msg).size(11.5).color(ROSE)).truncate())
+                .on_hover_text(&msg);
+        }
+        if let Some((ok, msg)) = self.action_banner.clone() {
             ui.add_space(4.0);
             let col = if ok { EMERALD } else { ROSE };
             let mut dismiss = false;
@@ -711,7 +737,8 @@ impl PmttmApp {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(RichText::new(&msg).size(11.5).color(col)).truncate(),
-                        );
+                        )
+                        .on_hover_text(&msg);
                     });
                 },
             );
@@ -803,26 +830,47 @@ impl PmttmApp {
             _ => INK_MUTED,
         };
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        pill(ui, state_str, state_color);
+        let state_pill = pill(ui, state_str, state_color);
+        if state_str == "OFFLINE" {
+            let tip = if let Some(err) = &self.status_error {
+                format!("pmttmd unreachable: {err}")
+            } else if let Some(st) = &self.status {
+                match &st.last_printer_error {
+                    Some(err) => format!(
+                        "Printer unreachable (last seen {}): {err}",
+                        st.printer.normalized_state()
+                    ),
+                    None => format!(
+                        "Printer unreachable (last seen {})",
+                        st.printer.normalized_state()
+                    ),
+                }
+            } else {
+                "Printer unreachable".to_owned()
+            };
+            state_pill.on_hover_text(tip);
+        }
         if let Some(st) = &self.status {
-            let noz = format!(
-                "Noz {:.1}/{:.0}°C",
-                st.printer.temp_nozzle.unwrap_or(0.0),
-                st.printer.target_nozzle.unwrap_or(0.0)
-            );
-            let bed = format!(
-                "Bed {:.1}/{:.0}°C",
-                st.printer.temp_bed.unwrap_or(0.0),
-                st.printer.target_bed.unwrap_or(0.0)
-            );
-            let z = format!("Z {:.2}mm", st.printer.axis_z.unwrap_or(0.0));
-            pill(ui, &noz, ORANGE);
-            pill(ui, &bed, TEAL);
-            pill(ui, &z, INK_SECONDARY);
-            if let Some((label, color, tooltip)) =
-                st.metrics.as_ref().and_then(filament_pill_summary)
-            {
-                pill(ui, &label, color).on_hover_text(tooltip);
+            if st.printer_reachable && self.status_error.is_none() {
+                let noz = format!(
+                    "Noz {:.1}/{:.0}°C",
+                    st.printer.temp_nozzle.unwrap_or(0.0),
+                    st.printer.target_nozzle.unwrap_or(0.0)
+                );
+                let bed = format!(
+                    "Bed {:.1}/{:.0}°C",
+                    st.printer.temp_bed.unwrap_or(0.0),
+                    st.printer.target_bed.unwrap_or(0.0)
+                );
+                let z = format!("Z {:.2}mm", st.printer.axis_z.unwrap_or(0.0));
+                pill(ui, &noz, ORANGE);
+                pill(ui, &bed, TEAL);
+                pill(ui, &z, INK_SECONDARY);
+                if let Some((label, color, tooltip)) =
+                    st.metrics.as_ref().and_then(filament_pill_summary)
+                {
+                    pill(ui, &label, color).on_hover_text(tooltip);
+                }
             }
             if let Some(rec) = &st.recording {
                 pill(ui, &format!("REC · {}f", rec.frame_count), ROSE);
@@ -1032,6 +1080,11 @@ impl PmttmApp {
                                 .truncate(),
                             );
                         }
+                        if self.live_texture.is_some()
+                            && let Some(err) = &self.live_camera_error
+                        {
+                            pill(ui, "CAM ERR", ROSE).on_hover_text(err);
+                        }
                         if let Some((name, _)) = &active_job_header {
                             ui.add(
                                 egui::Label::new(
@@ -1079,16 +1132,23 @@ impl PmttmApp {
                 }
 
                 let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
+                let reachable = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.printer_reachable)
+                    && self.status_error.is_none();
                 let ready = self
                     .status
                     .as_ref()
                     .is_some_and(|s| s.printer.is_ready_to_start());
                 let inspect_resp = ui
-                    .add_enabled(armed && ready, egui::Button::new("Inspect Bed"))
+                    .add_enabled(armed && ready && reachable, egui::Button::new("Inspect Bed"))
                     .on_hover_text(
                         "Zero-heat XY home & rear-right park to clear the gantry out of camera view (no heating, no Z probe, no recorded run)",
                     )
-                    .on_disabled_hover_text(if !ready {
+                    .on_disabled_hover_text(if !reachable {
+                        "Printer is offline / unreachable"
+                    } else if !ready {
                         "Inspect Bed is only available while the printer is IDLE, FINISHED, or STOPPED"
                     } else {
                         "Click Disarmed -> Print Armed in the top bar first to allow gantry motion"
@@ -1125,36 +1185,78 @@ impl PmttmApp {
                     egui::Image::new(tex).paint_at(ui, img_rect);
                 }
             } else {
-                let msg = if !self.camera_live {
-                    "Live camera paused — click Live: OFF to resume"
+                let (msg, is_error) = if !self.camera_live {
+                    ("Live camera paused — click Live: OFF to resume", false)
                 } else if let Some(err) = &self.live_camera_error {
-                    err.as_str()
+                    (err.as_str(), true)
                 } else {
-                    "Waiting for Buddy3D RTSP frame from pmttmd…"
+                    ("Waiting for Buddy3D RTSP frame from pmttmd…", false)
                 };
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    msg,
-                    FontId::proportional(13.0),
-                    INK_MUTED,
-                );
-                if fullscreen {
-                    painter.text(
-                        rect.center() + vec2(0.0, 22.0),
-                        Align2::CENTER_CENTER,
-                        "Double-click or press Esc to exit fullscreen",
-                        FontId::monospace(11.0),
-                        INK_MUTED,
+                let inner_rect = rect.shrink2(vec2(16.0, 12.0));
+                if inner_rect.width() > 24.0 && inner_rect.height() > 20.0 {
+                    let hint_reserve = if fullscreen { 26.0 } else { 0.0 };
+                    let text_h = (inner_rect.height() - hint_reserve).max(20.0);
+                    let max_rows = ((text_h / 18.0).floor() as usize).clamp(2, 10);
+                    let mut job = egui::text::LayoutJob::simple(
+                        msg.to_owned(),
+                        FontId::proportional(12.5),
+                        if is_error { ROSE } else { INK_MUTED },
+                        inner_rect.width(),
+                    );
+                    job.wrap.max_rows = max_rows;
+                    job.wrap.break_anywhere = true;
+                    job.halign = Align::Center;
+
+                    let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                    let block_h = galley.size().y + hint_reserve;
+                    let top_pad = ((inner_rect.height() - block_h) * 0.5).max(0.0);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(Layout::top_down(Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(inner_rect);
+                            ui.add_space(top_pad);
+                            ui.add(
+                                egui::Label::new(job)
+                                    .selectable(false)
+                                    .sense(Sense::empty()),
+                            );
+                            if fullscreen {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Double-click or press Esc to exit fullscreen",
+                                        )
+                                        .font(FontId::monospace(11.0))
+                                        .color(INK_MUTED),
+                                    )
+                                    .selectable(false)
+                                    .sense(Sense::empty()),
+                                );
+                            }
+                        },
                     );
                 }
             }
 
-            let resp = resp.on_hover_text(if fullscreen {
-                "Double-click to exit fullscreen (Esc, F, or F11)"
+            let hover_tip = if let Some(err) = &self.live_camera_error
+                && self.live_texture.is_none()
+                && self.camera_live
+            {
+                let action = if fullscreen {
+                    "Double-click to exit fullscreen (Esc, F, or F11)"
+                } else {
+                    "Double-click to expand camera feed to full screen (F or F11)"
+                };
+                format!("{err}\n\n{action}")
+            } else if fullscreen {
+                "Double-click to exit fullscreen (Esc, F, or F11)".to_owned()
             } else {
-                "Double-click to expand camera feed to full screen (F or F11)"
-            });
+                "Double-click to expand camera feed to full screen (F or F11)".to_owned()
+            };
+            let resp = resp.on_hover_text(hover_tip);
             if resp.double_clicked() {
                 toggle_fullscreen = true;
             }
@@ -1177,7 +1279,18 @@ impl PmttmApp {
             ui.add_space(6.0);
 
             if let Some(st) = &self.status {
-                if let Some(job) = &st.job {
+                if !st.printer_reachable || self.status_error.is_some() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Printer offline · last seen {} ({})",
+                            st.printer.hostname.as_deref().unwrap_or("CORE One+"),
+                            st.printer.normalized_state(),
+                        ))
+                        .size(12.0)
+                        .color(ROSE),
+                    );
+                    ui.add_space(6.0);
+                } else if let Some(job) = &st.job {
                     let name = job
                         .display_name
                         .as_deref()
@@ -1318,11 +1431,13 @@ impl PmttmApp {
             .status
             .as_ref()
             .is_some_and(|s| s.safety.bed_clear_confirmed_at_ms.is_some());
+        let reachable = self.status.as_ref().is_some_and(|s| s.printer_reachable)
+            && self.status_error.is_none();
         let ready = self
             .status
             .as_ref()
             .is_some_and(|s| s.printer.is_ready_to_start());
-        let can_start = armed && bed_clear && ready;
+        let can_start = armed && bed_clear && ready && reachable;
 
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1432,7 +1547,9 @@ impl PmttmApp {
 
             if !can_start {
                 ui.add_space(4.0);
-                let hint = if !ready {
+                let hint = if !reachable {
+                    "Printer is offline / unreachable."
+                } else if !ready {
                     "Printer must be IDLE / FINISHED / STOPPED to start a print."
                 } else if !armed {
                     "Click Disarmed -> Print Armed + Confirm Bed Clear in top bar to start."

@@ -1154,3 +1154,149 @@ fn camera_fullscreen_ignores_repeat_and_modified_keys_and_reconciles_delayed_vie
     assert!(!app.is_camera_fullscreen());
     assert!(!cmds.contains(&ViewportCommand::Fullscreen(false)));
 }
+
+#[test]
+fn offline_printer_shows_offline_state_and_wraps_long_camera_errors() {
+    let mut status = sample_status();
+    status.printer_reachable = false;
+    status.printer.state = "FINISHED".into();
+    status.printer.temp_nozzle = Some(27.7);
+    status.printer.temp_bed = Some(25.7);
+    status.safety.armed = true;
+    status.last_printer_error = Some(
+        "printer HTTP error: error sending request for url (http://printer.local/api/v1/status)"
+            .into(),
+    );
+
+    let long_cam_err = "daemon returned 503 Service Unavailable: ffmpeg exited: [tcp @ 0x5900702d7b80] Connection to tcp://camera.local:554?timeout=0 failed: No route to host\n[in#0 @ 0x5900702d4cc0] Error opening input: No route to host\nError opening input file rtsp://camera.local:554/live.";
+
+    let mut harness = workbench(status.clone());
+    harness
+        .state_mut()
+        .set_live_camera_error_for_test(Some(long_cam_err.into()));
+
+    for (w, h) in [(1440.0, 900.0), (920.0, 620.0)] {
+        harness.set_size(vec2(w, h)).run();
+
+        // Top bar reports OFFLINE instead of stale cached FINISHED / temperatures.
+        assert!(harness.query_by_label("OFFLINE").is_some());
+        assert!(harness.query_by_label("FINISHED").is_none());
+        assert!(harness.query_by_label("Noz 27.7/0°C").is_none());
+        assert!(harness.query_by_label("Bed 25.7/0°C").is_none());
+        assert!(
+            harness
+                .query_by_label(
+                    "Printer offline (last seen FINISHED): printer HTTP error: error sending request for url (http://printer.local/api/v1/status)"
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Printer offline · last seen prusa-core-one (FINISHED)")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Printer is offline / unreachable.")
+                .is_some()
+        );
+        // Inspect Bed is disabled while offline even when armed.
+        assert!(
+            harness
+                .get_by_label("Inspect Bed")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Long ffmpeg camera error wraps strictly inside the camera column and above telemetry.
+        let cam_hdr = harness.get_by_label("BUDDY3D CAMERA").rect();
+        let files_hdr = harness.get_by_label("USB PRINT FILES").rect();
+        let telem_hdr = harness.get_by_label("TELEMETRY & ACTIVE JOB").rect();
+        let err_label = harness.get_by_label(long_cam_err).rect();
+        assert!(
+            err_label.left() >= cam_hdr.left() - 2.0,
+            "camera error overflowed left at {w}: err={err_label:?} cam={cam_hdr:?}"
+        );
+        assert!(
+            err_label.right() < files_hdr.left(),
+            "camera error overflowed into USB files at {w}: err={err_label:?} files={files_hdr:?}"
+        );
+        assert!(
+            err_label.bottom() < telem_hdr.top(),
+            "camera error overflowed vertically into telemetry at {w}x{h}: err={err_label:?} telem={telem_hdr:?}"
+        );
+    }
+
+    // Double-clicking on the wrapped camera error still enters fullscreen cleanly.
+    harness.set_size(vec2(1440.0, 900.0)).run();
+    let err_center = harness.get_by_label(long_cam_err).rect().center();
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerMoved(err_center));
+    for _ in 0..2 {
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: err_center,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerButton {
+                pos: err_center,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            });
+    }
+    harness.run();
+    assert!(
+        harness.state().is_camera_fullscreen(),
+        "double-clicking wrapped camera error placeholder should enter fullscreen"
+    );
+    harness.key_press(eframe::egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().is_camera_fullscreen());
+
+    // When a stale frame is still displayed while camera errors, CAM ERR badge appears cleanly.
+    let ctx = harness.ctx.clone();
+    harness.state_mut().set_live_frame_for_test(&ctx, 1280, 720);
+    harness.run();
+    let cam_err_pill = harness.get_by_label("CAM ERR").rect();
+    assert!(cam_err_pill.right() < harness.get_by_label("USB PRINT FILES").rect().left());
+
+    // When printer comes back online, normal state and temp pills return and Inspect Bed unlocks.
+    status.printer_reachable = true;
+    status.last_printer_error = None;
+    harness.state_mut().set_status_for_test(status);
+    harness.state_mut().set_live_camera_error_for_test(None);
+    harness.run();
+    assert!(harness.query_by_label("FINISHED").is_some());
+    assert!(harness.query_by_label("Noz 27.7/0°C").is_some());
+    assert!(harness.query_by_label("CAM ERR").is_none());
+    assert!(
+        !harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // If pmttmd itself becomes unreachable (status_error), top bar switches to OFFLINE.
+    harness
+        .state_mut()
+        .set_status_error_for_test(Some("connection refused".into()));
+    harness.run();
+    assert!(harness.query_by_label("OFFLINE").is_some());
+    assert!(harness.query_by_label("Noz 27.7/0°C").is_none());
+    assert!(
+        harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
