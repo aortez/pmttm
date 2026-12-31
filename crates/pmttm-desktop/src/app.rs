@@ -373,6 +373,33 @@ impl PmttmApp {
         self.status_error = err;
     }
 
+    pub fn set_files_for_test(&mut self, files: FileListResponse) {
+        self.files = Some(files);
+        self.files_error = None;
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.status.is_none() && self.status_error.is_none()
+    }
+
+    fn is_printer_reachable(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.printer_reachable) && self.status_error.is_none()
+    }
+
+    fn apply_status_update(&mut self, st: StatusResponse) {
+        if st.printer_reachable
+            && let (Some(n), Some(b)) = (st.printer.temp_nozzle, st.printer.temp_bed)
+        {
+            if self.temp_history.len() >= MAX_TEMP_HISTORY {
+                self.temp_history.pop_front();
+            }
+            self.temp_history
+                .push_back(TempSample { nozzle: n, bed: b });
+        }
+        self.status_error = None;
+        self.status = Some(st);
+    }
+
     fn set_camera_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
         if self.camera_fullscreen == fullscreen {
             return;
@@ -485,9 +512,24 @@ impl PmttmApp {
 
         if self.daemon_url != next.daemon_url {
             self.daemon_url = next.daemon_url.clone();
+            self.status = None;
             self.status_error = None;
+            self.files = None;
             self.files_error = None;
+            self.runs.clear();
+            self.temp_history.clear();
+            self.live_texture = None;
+            self.live_frame_meta = None;
             self.live_camera_error = None;
+            self.thumbnails.clear();
+            self.thumbnail_order.clear();
+            self.thumbnails_requested.clear();
+            self.selected_run_id = None;
+            self.selected_run = None;
+            self.selected_run_telemetry.clear();
+            self.run_frame_textures.clear();
+            self.run_frame_order.clear();
+            self.run_frame_requested.clear();
             if !self.offline_test {
                 self.worker = Some(DaemonWorker::spawn(
                     self.daemon_url.clone(),
@@ -509,18 +551,7 @@ impl PmttmApp {
         for ev in events {
             match ev {
                 WorkerEvent::Status(Ok(st)) => {
-                    let st = *st;
-                    if st.printer_reachable
-                        && let (Some(n), Some(b)) = (st.printer.temp_nozzle, st.printer.temp_bed)
-                    {
-                        if self.temp_history.len() >= MAX_TEMP_HISTORY {
-                            self.temp_history.pop_front();
-                        }
-                        self.temp_history
-                            .push_back(TempSample { nozzle: n, bed: b });
-                    }
-                    self.status_error = None;
-                    self.status = Some(st);
+                    self.apply_status_update(*st);
                 }
                 WorkerEvent::Status(Err(err)) => {
                     self.status_error = Some(err);
@@ -624,7 +655,7 @@ impl PmttmApp {
             vec2(ui.available_width(), ui.spacing().interact_size.y),
             Layout::right_to_left(Align::Center),
             |ui| {
-                self.render_print_controls(ui, &state_str);
+                self.render_print_controls(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     egui::ScrollArea::horizontal()
                         .id_salt("pmttm_telemetry")
@@ -897,8 +928,9 @@ impl PmttmApp {
         }
     }
 
-    fn render_print_controls(&self, ui: &mut Ui, state_str: &str) {
+    fn render_print_controls(&self, ui: &mut Ui) {
         let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
+        let reachable = self.is_printer_reachable();
         let active_print = self
             .status
             .as_ref()
@@ -915,20 +947,33 @@ impl PmttmApp {
             self.send_cmd(UiCommand::Stop);
         }
 
-        let paused = state_str == "PAUSED";
+        // Derive paused from the cached printer state (not the displayed OFFLINE
+        // banner) and isolate Pause/Resume IDs so reconnection mid-click can
+        // never turn a Pause press into a Resume command.
+        let paused = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.printer.normalized_state() == "PAUSED");
         let (label, color, enabled, command) = if paused {
-            ("Resume", EMERALD, armed, UiCommand::Resume)
+            ("Resume", EMERALD, armed && reachable, UiCommand::Resume)
         } else {
             ("Pause", AMBER, active_print, UiCommand::Pause)
         };
-        let button = egui::Button::new(RichText::new(label).color(color)).min_size(vec2(80.0, 0.0));
-        let response = ui.add_enabled(enabled, button);
-        if response.clicked() {
-            self.send_cmd(command);
-        }
-        if paused {
-            response.on_disabled_hover_text("Resume paused print (requires Arm Print)");
-        }
+        ui.push_id(("job_action", label), |ui| {
+            let button =
+                egui::Button::new(RichText::new(label).color(color)).min_size(vec2(80.0, 0.0));
+            let response = ui.add_enabled(enabled, button);
+            if response.clicked() {
+                self.send_cmd(command);
+            }
+            if paused {
+                response.on_disabled_hover_text(if !reachable {
+                    "Printer is offline / unreachable"
+                } else {
+                    "Resume paused print (requires Arm Print)"
+                });
+            }
+        });
 
         if !active_print {
             let bed_clear = self
@@ -1024,7 +1069,9 @@ impl PmttmApp {
                 ui.set_min_height(ui.available_height());
             }
 
-            let active_job_header = if fullscreen {
+            let reachable = self.is_printer_reachable();
+            let connecting = self.is_connecting();
+            let active_job_header = if fullscreen && reachable {
                 self.status.as_ref().and_then(|s| s.job.as_ref()).map(|job| {
                     let name = job
                         .display_name
@@ -1051,8 +1098,13 @@ impl PmttmApp {
                     if ui.small_button(btn_text).on_hover_text(tip).clicked() {
                         toggle_fullscreen = true;
                     }
-                    // Reserve progress + ETA on the right before truncating long
-                    // job filenames on the left so progress stays legible at 920px.
+                    // Reserve CAM ERR and progress on the right before truncating
+                    // resolution/job labels on the left so badges never cover Fullscreen.
+                    if self.live_texture.is_some()
+                        && let Some(err) = &self.live_camera_error
+                    {
+                        pill(ui, "CAM ERR", ROSE).on_hover_text(err);
+                    }
                     if let Some((_, progress)) = &active_job_header {
                         ui.label(
                             RichText::new(progress)
@@ -1079,11 +1131,6 @@ impl PmttmApp {
                                 )
                                 .truncate(),
                             );
-                        }
-                        if self.live_texture.is_some()
-                            && let Some(err) = &self.live_camera_error
-                        {
-                            pill(ui, "CAM ERR", ROSE).on_hover_text(err);
                         }
                         if let Some((name, _)) = &active_job_header {
                             ui.add(
@@ -1132,11 +1179,6 @@ impl PmttmApp {
                 }
 
                 let armed = self.status.as_ref().is_some_and(|s| s.safety.armed);
-                let reachable = self
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.printer_reachable)
-                    && self.status_error.is_none();
                 let ready = self
                     .status
                     .as_ref()
@@ -1146,7 +1188,9 @@ impl PmttmApp {
                     .on_hover_text(
                         "Zero-heat XY home & rear-right park to clear the gantry out of camera view (no heating, no Z probe, no recorded run)",
                     )
-                    .on_disabled_hover_text(if !reachable {
+                    .on_disabled_hover_text(if connecting {
+                        "Connecting to pmttmd…"
+                    } else if !reachable {
                         "Printer is offline / unreachable"
                     } else if !ready {
                         "Inspect Bed is only available while the printer is IDLE, FINISHED, or STOPPED"
@@ -1215,7 +1259,9 @@ impl PmttmApp {
                             .max_rect(inner_rect)
                             .layout(Layout::top_down(Align::Center)),
                         |ui| {
-                            ui.set_clip_rect(inner_rect);
+                            // Intersect with inherited clip rect so scrolled errors
+                            // never paint over the top bar or action banner.
+                            ui.shrink_clip_rect(inner_rect);
                             ui.add_space(top_pad);
                             ui.add(
                                 egui::Label::new(job)
@@ -1320,7 +1366,9 @@ impl PmttmApp {
                     );
                     ui.add_space(6.0);
                 }
-                if let Some(metrics) = &st.metrics
+                if st.printer_reachable
+                    && self.status_error.is_none()
+                    && let Some(metrics) = &st.metrics
                     && let Some((summary, color)) = format_metrics_line(metrics)
                 {
                     ui.label(
@@ -1330,7 +1378,9 @@ impl PmttmApp {
                     );
                     ui.add_space(6.0);
                 }
-                if let Some(health) = &st.health
+                if st.printer_reachable
+                    && self.status_error.is_none()
+                    && let Some(health) = &st.health
                     && health.vision_configured
                 {
                     let vision_summary = match &health.last_vision_check {
@@ -1431,8 +1481,8 @@ impl PmttmApp {
             .status
             .as_ref()
             .is_some_and(|s| s.safety.bed_clear_confirmed_at_ms.is_some());
-        let reachable = self.status.as_ref().is_some_and(|s| s.printer_reachable)
-            && self.status_error.is_none();
+        let connecting = self.is_connecting();
+        let reachable = self.is_printer_reachable();
         let ready = self
             .status
             .as_ref()
@@ -1547,7 +1597,9 @@ impl PmttmApp {
 
             if !can_start {
                 ui.add_space(4.0);
-                let hint = if !reachable {
+                let hint = if connecting {
+                    "Connecting to pmttmd…"
+                } else if !reachable {
                     "Printer is offline / unreachable."
                 } else if !ready {
                     "Printer must be IDLE / FINISHED / STOPPED to start a print."
@@ -2111,7 +2163,7 @@ impl PmttmApp {
 
         let viewport_h = ctx.input(|i| i.viewport_rect().height());
         let max_window_h = (viewport_h - 24.0).max(320.0);
-        let scroll_h = (max_window_h - 190.0).clamp(180.0, 360.0);
+        let scroll_h = (max_window_h - 236.0).clamp(180.0, 520.0);
 
         egui::Window::new("Settings")
             .id(egui::Id::new("pmttm_settings_window"))
@@ -2256,7 +2308,7 @@ impl PmttmApp {
                                 .color(TEAL),
                         );
                         ui.add_space(4.0);
-                        ui.label(
+                        let daemon_url_lbl = ui.label(
                             RichText::new("pmttmd daemon URL")
                                 .size(11.5)
                                 .color(INK_SECONDARY),
@@ -2265,7 +2317,8 @@ impl PmttmApp {
                             egui::TextEdit::singleline(&mut self.settings_draft.daemon_url)
                                 .hint_text(DEFAULT_DAEMON_URL)
                                 .desired_width(ui.available_width()),
-                        );
+                        )
+                        .labelled_by(daemon_url_lbl.id);
                         ui.add_space(4.0);
                         ui.checkbox(
                             &mut self.settings_draft.camera_live,
@@ -2607,5 +2660,48 @@ mod tests {
         assert!(!requested.contains("run/frame_000000.jpg"));
         assert!(map.contains_key("run/frame_000023.jpg"));
         assert!(requested.contains("run/frame_000023.jpg"));
+    }
+
+    #[test]
+    fn offline_status_updates_do_not_append_stale_temperatures() {
+        let mut app = PmttmApp::new(
+            &egui::Context::default(),
+            DesktopConfig {
+                offline_test: true,
+                ..Default::default()
+            },
+        );
+        let mk_status = |reachable: bool, noz: f64, bed: f64| StatusResponse {
+            timestamp_ms: 1,
+            backend: "prusalink".into(),
+            printer_reachable: reachable,
+            last_printer_error: (!reachable).then(|| "timeout".into()),
+            printer: pmttm_core::PrinterStatus {
+                state: "FINISHED".into(),
+                temp_nozzle: Some(noz),
+                temp_bed: Some(bed),
+                ..Default::default()
+            },
+            job: None,
+            storage: pmttm_core::StorageInfo::default(),
+            camera: pmttm_core::CameraStatus::default(),
+            recording: None,
+            safety: pmttm_core::SafetyState::default(),
+            metrics: None,
+            health: None,
+        };
+
+        app.apply_status_update(mk_status(true, 210.0, 60.0));
+        app.apply_status_update(mk_status(true, 212.0, 60.0));
+        assert_eq!(app.temp_history.len(), 2);
+
+        // Repeated offline polls with cached temps must not pollute temp_history.
+        app.apply_status_update(mk_status(false, 212.0, 60.0));
+        app.apply_status_update(mk_status(false, 212.0, 60.0));
+        assert_eq!(app.temp_history.len(), 2);
+
+        // Recovery resumes recording live samples.
+        app.apply_status_update(mk_status(true, 200.0, 58.0));
+        assert_eq!(app.temp_history.len(), 3);
     }
 }
