@@ -7,8 +7,9 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use pmttm_core::{
-    ActiveJob, ActiveRecording, AlertSeverity, CameraStatus, HealthAlert, HealthWatcherStatus,
-    LiveMetrics, PrinterStatus, RunMetadata, RunOutcome, SafetyState, StatusResponse, StorageInfo,
+    ActiveJob, ActiveRecording, AlertSeverity, CameraStatus, FileListResponse, HealthAlert,
+    HealthWatcherStatus, LiveMetrics, PrinterStatus, RunMetadata, RunOutcome, SafetyState,
+    StatusResponse, StorageFile, StorageInfo,
 };
 use pmttm_desktop::app::{DesktopConfig, PmttmApp, WorkbenchTab};
 use pmttm_desktop::chat_dock::pmttm_chat_theme;
@@ -1153,4 +1154,411 @@ fn camera_fullscreen_ignores_repeat_and_modified_keys_and_reconciles_delayed_vie
     );
     assert!(!app.is_camera_fullscreen());
     assert!(!cmds.contains(&ViewportCommand::Fullscreen(false)));
+}
+
+#[test]
+fn offline_printer_shows_offline_state_and_wraps_long_camera_errors() {
+    let mut status = sample_status();
+    status.printer_reachable = false;
+    status.printer.state = "FINISHED".into();
+    status.printer.temp_nozzle = Some(27.7);
+    status.printer.temp_bed = Some(25.7);
+    status.safety.armed = true;
+    status.safety.bed_clear_confirmed_at_ms = Some(1_798_355_000_000);
+    status.last_printer_error = Some(
+        "printer HTTP error: error sending request for url (http://printer.local/api/v1/status)"
+            .into(),
+    );
+    status.metrics = Some(LiveMetrics {
+        configured: true,
+        packet_count: 10,
+        filament_loaded: Some(true),
+        side_filament_loaded: Some(true),
+        loaded_filament: Some("PLA".into()),
+        ..Default::default()
+    });
+
+    let long_cam_err = "daemon returned 503 Service Unavailable: ffmpeg exited: [tcp @ 0x5900702d7b80] Connection to tcp://camera.local:554?timeout=0 failed: No route to host\n[in#0 @ 0x5900702d4cc0] Error opening input: No route to host\nError opening input file rtsp://camera.local:554/live.";
+
+    let mut harness = workbench(status.clone());
+    harness.state_mut().set_files_for_test(FileListResponse {
+        storage: "usb".into(),
+        path: "/usb/".into(),
+        files: vec![StorageFile {
+            name: "PART~1.BGC".into(),
+            display_name: "Part_PLA_020.bgcode".into(),
+            path: "PART~1.BGC".into(),
+            file_type: "PRINT_FILE".into(),
+            size_bytes: Some(420_000),
+            m_timestamp: Some(1_798_355_000),
+            thumbnail_path: None,
+        }],
+    });
+    harness
+        .state_mut()
+        .set_live_camera_error_for_test(Some(long_cam_err.into()));
+
+    for (w, h) in [(1440.0, 900.0), (920.0, 620.0)] {
+        harness.set_size(vec2(w, h)).run();
+
+        // Top bar reports OFFLINE instead of stale cached FINISHED / temperatures / metrics.
+        assert!(harness.query_by_label("OFFLINE").is_some());
+        assert!(harness.query_by_label("FINISHED").is_none());
+        assert!(harness.query_by_label("Noz 27.7/0°C").is_none());
+        assert!(harness.query_by_label("Bed 25.7/0°C").is_none());
+        assert!(harness.query_by_label("Fil PLA").is_none());
+        assert!(
+            harness
+                .query_by_label(
+                    "Printer offline (last seen FINISHED): printer HTTP error: error sending request for url (http://printer.local/api/v1/status)"
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Printer offline · last seen prusa-core-one (FINISHED)")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Printer is offline / unreachable.")
+                .is_some()
+        );
+        // Inspect Bed and Start Print are both disabled while offline even when armed + bed clear.
+        assert!(
+            harness
+                .get_by_label("Inspect Bed")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .get_by_label("Start Print")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Long ffmpeg camera error wraps strictly inside the camera column and above telemetry.
+        let cam_hdr = harness.get_by_label("BUDDY3D CAMERA").rect();
+        let files_hdr = harness.get_by_label("USB PRINT FILES").rect();
+        let telem_hdr = harness.get_by_label("TELEMETRY & ACTIVE JOB").rect();
+        let err_label = harness.get_by_label(long_cam_err).rect();
+        assert!(
+            err_label.left() >= cam_hdr.left() - 2.0,
+            "camera error overflowed left at {w}: err={err_label:?} cam={cam_hdr:?}"
+        );
+        assert!(
+            err_label.right() < files_hdr.left(),
+            "camera error overflowed into USB files at {w}: err={err_label:?} files={files_hdr:?}"
+        );
+        assert!(
+            err_label.bottom() < telem_hdr.top(),
+            "camera error overflowed vertically into telemetry at {w}x{h}: err={err_label:?} telem={telem_hdr:?}"
+        );
+
+        // Double-clicking on the wrapped camera error enters and exits fullscreen cleanly.
+        let err_center = err_label.center();
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerMoved(err_center));
+        for _ in 0..2 {
+            harness
+                .input_mut()
+                .events
+                .push(eframe::egui::Event::PointerButton {
+                    pos: err_center,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+            harness
+                .input_mut()
+                .events
+                .push(eframe::egui::Event::PointerButton {
+                    pos: err_center,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+        }
+        harness.run();
+        assert!(
+            harness.state().is_camera_fullscreen(),
+            "double-clicking wrapped camera error should enter fullscreen at {w}x{h}"
+        );
+        harness.key_press(eframe::egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().is_camera_fullscreen());
+    }
+
+    // With a stale frame + camera error, CAM ERR sits strictly LEFT of Fullscreen
+    // (never overlapping or intercepting clicks) at 920px, 1059px, and 1440px.
+    let ctx = harness.ctx.clone();
+    harness.state_mut().set_live_frame_for_test(&ctx, 1280, 720);
+    for (w, h) in [(920.0, 620.0), (1059.0, 620.0), (1440.0, 900.0)] {
+        harness.set_size(vec2(w, h)).run();
+        let cam_err_pill = harness.get_by_label("CAM ERR").rect();
+        let fs_btn = harness.get_by_label("Fullscreen").rect();
+        assert!(
+            cam_err_pill.right() <= fs_btn.left(),
+            "CAM ERR overlapped Fullscreen at {w}: pill={cam_err_pill:?} fs={fs_btn:?}"
+        );
+        harness.get_by_label("Fullscreen").click();
+        harness.run();
+        assert!(
+            harness.state().is_camera_fullscreen(),
+            "Fullscreen click was intercepted at {w}"
+        );
+        harness.get_by_label("Exit Fullscreen").click();
+        harness.run();
+        assert!(!harness.state().is_camera_fullscreen());
+    }
+
+    // Cached PAUSED print going offline keeps Resume (disabled) rather than flipping
+    // to Pause, keeps STOP Print enabled, and hides stale fullscreen job progress.
+    let mut paused_offline = status.clone();
+    paused_offline.printer.state = "PAUSED".into();
+    paused_offline.job = Some(ActiveJob {
+        id: 7,
+        state: "PAUSED".into(),
+        progress: 60.0,
+        time_remaining_s: Some(1260),
+        time_printing_s: Some(900),
+        display_name: Some("PausedPart.bgcode".into()),
+        file_name: None,
+        file_path: None,
+        size_bytes: None,
+    });
+    harness
+        .state_mut()
+        .set_status_for_test(paused_offline.clone());
+    harness.set_size(vec2(1440.0, 900.0)).run();
+    assert!(harness.query_by_label("Pause").is_none());
+    assert!(
+        harness
+            .get_by_label("Resume")
+            .accesskit_node()
+            .is_disabled(),
+        "Resume must stay disabled while printer is offline"
+    );
+    assert!(
+        !harness
+            .get_by_label("STOP Print")
+            .accesskit_node()
+            .is_disabled(),
+        "STOP Print must remain enabled for cached active prints even while offline"
+    );
+    harness.get_by_label("Fullscreen").click();
+    harness.run();
+    assert!(
+        harness.query_by_label("60.0% · 21m 00s left").is_none(),
+        "stale fullscreen job progress should be hidden while offline"
+    );
+    harness.key_press(eframe::egui::Key::Escape);
+    harness.run();
+
+    // When printer comes back online, normal state, temp pills, Inspect Bed, and Start Print unlock.
+    status.printer_reachable = true;
+    status.last_printer_error = None;
+    harness.state_mut().set_status_for_test(status);
+    harness.state_mut().set_live_camera_error_for_test(None);
+    harness.run();
+    assert!(harness.query_by_label("FINISHED").is_some());
+    assert!(harness.query_by_label("Noz 27.7/0°C").is_some());
+    assert!(harness.query_by_label("CAM ERR").is_none());
+    assert!(
+        !harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !harness
+            .get_by_label("Start Print")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // If pmttmd itself becomes unreachable (status_error), top bar switches to OFFLINE.
+    harness
+        .state_mut()
+        .set_status_error_for_test(Some("connection refused".into()));
+    harness.run();
+    assert!(harness.query_by_label("OFFLINE").is_some());
+    assert!(harness.query_by_label("Noz 27.7/0°C").is_none());
+    assert!(
+        harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        harness
+            .get_by_label("Start Print")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn reconnect_during_paused_button_press_never_triggers_unintended_resume() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let resume_hit = Arc::new(AtomicBool::new(false));
+    let resume_bg = Arc::clone(&resume_hit);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let resume_bg = Arc::clone(&resume_bg);
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("POST /api/v1/job/resume ") {
+                    resume_bg.store(true, Ordering::SeqCst);
+                }
+                let body = if line.starts_with("GET /api/v1/files") {
+                    r#"{"storage":"usb","path":"/usb/","files":[]}"#
+                } else {
+                    r#"{"ok":true,"message":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let cfg = DesktopConfig {
+        daemon_url: format!("http://{addr}"),
+        camera_live: false,
+        ..Default::default()
+    };
+    let mut app = PmttmApp::new(&eframe::egui::Context::default(), cfg);
+
+    // Armed PAUSED job currently offline.
+    let mut paused_offline = sample_status();
+    paused_offline.printer_reachable = false;
+    paused_offline.printer.state = "PAUSED".into();
+    paused_offline.safety.armed = true;
+    app.set_status_for_test(paused_offline.clone());
+
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 720.0))
+        .build_ui_state(|ui, app: &mut PmttmApp| app.render_ui(ui), app);
+    pmttm_chat_theme().apply(&harness.ctx);
+    harness.step();
+
+    // Pointer press over the disabled Resume button while offline.
+    let btn_center = harness.get_by_label("Resume").rect().center();
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerMoved(btn_center));
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerButton {
+            pos: btn_center,
+            button: eframe::egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+    harness.step();
+
+    // Printer reconnects as PAUSED before mouse release.
+    let mut paused_online = paused_offline;
+    paused_online.printer_reachable = true;
+    harness.state_mut().set_status_for_test(paused_online);
+    harness
+        .input_mut()
+        .events
+        .push(eframe::egui::Event::PointerButton {
+            pos: btn_center,
+            button: eframe::egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+    harness.step();
+
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        !resume_hit.load(Ordering::SeqCst),
+        "reconnecting between mouse-down and mouse-up must not dispatch Resume"
+    );
+}
+
+#[test]
+fn startup_connecting_state_and_daemon_switch_clear_stale_controls() {
+    let app = PmttmApp::new(
+        &eframe::egui::Context::default(),
+        DesktopConfig {
+            offline_test: true,
+            ..Default::default()
+        },
+    );
+    let mut harness = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .build_ui_state(|ui, app: &mut PmttmApp| app.render_ui(ui), app);
+    pmttm_chat_theme().apply(&harness.ctx);
+    harness.step();
+
+    // Before first status poll, top bar and USB card agree on CONNECTING (not offline).
+    assert!(harness.query_by_label("CONNECTING").is_some());
+    assert!(harness.query_by_label("Connecting to pmttmd…").is_some());
+    assert!(
+        harness
+            .query_by_label("Printer is offline / unreachable.")
+            .is_none()
+    );
+    assert!(
+        harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // Populate an armed online status, then change daemon URL in Settings:
+    // cached status must clear back to CONNECTING with Inspect Bed disabled.
+    let mut online = sample_status();
+    online.safety.armed = true;
+    harness.state_mut().set_status_for_test(online);
+    harness.run();
+    assert!(
+        !harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    harness.get_by_label("Settings").click();
+    harness.run();
+    let url_input = harness.get_by_label("pmttmd daemon URL");
+    url_input.click();
+    url_input.type_text("/alt");
+    harness.run();
+    harness.get_by_label("Save Settings").click();
+    harness.run();
+    harness.get_by_label("Close").click();
+    harness.run();
+
+    assert!(harness.query_by_label("CONNECTING").is_some());
+    assert!(
+        harness
+            .get_by_label("Inspect Bed")
+            .accesskit_node()
+            .is_disabled()
+    );
 }
